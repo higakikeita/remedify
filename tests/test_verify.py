@@ -179,3 +179,31 @@ class TestVerifyCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExplanationHandoff(unittest.TestCase):
+    """Role split (2026-12-29): remedify verifies; WhyQ explains residuals."""
+
+    def setUp(self):
+        self.v = remedify.verify(
+            remedify.parse_trivy(load("verify-before.json")),
+            remedify.parse_trivy(load("verify-after.json")))
+
+    def test_handoff_counts_residuals(self):
+        h = self.v["explanation_handoff"]
+        self.assertEqual(h["tool"], "whyq")
+        self.assertEqual(h["residual"]["remaining"],
+                         len(self.v["remaining"]))
+        self.assertEqual(h["residual"]["new"], len(self.v["new"]))
+        self.assertEqual(h["residual"]["anomalies"],
+                         len(self.v["anomalies"]))
+
+    def test_markdown_points_to_whyq(self):
+        self.assertIn("WhyQ", remedify.render_verify_markdown(self.v))
+
+    def test_no_residual_no_pointer(self):
+        empty = {"ArtifactName": "x", "Metadata": {"OS": {"Family": "ubuntu",
+                 "Name": "22.04"}}, "Results": []}
+        v = remedify.verify(remedify.parse_trivy(empty),
+                            remedify.parse_trivy(empty))
+        self.assertNotIn("WhyQ", remedify.render_verify_markdown(v))

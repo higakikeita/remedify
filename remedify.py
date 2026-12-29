@@ -2112,6 +2112,22 @@ def verify(before_parsed, after_parsed):
             "new": len(new), "unfixable_remaining": len(unfixable_remaining),
             "anomalies": len(anomalies),
         },
+        # Role split (2026-12-29): remedify decides the fix and verifies
+        # whether it landed; explaining *why* residual findings remain is
+        # WhyQ's job. Hand the residuals over explicitly instead of
+        # growing explanation prose here.
+        "explanation_handoff": {
+            "tool": "whyq",
+            "url": "https://github.com/higakikeita/whyq",
+            "residual": {
+                "remaining": len(actionable_remaining) + len(unfixable_remaining),
+                "new": len(new),
+                "anomalies": len(anomalies),
+            },
+            "note": ("remedify verified what closed and what remains; "
+                     "whyq explains why the residual findings matter "
+                     "and why they survived."),
+        },
         "resolved": sorted(resolved, key=lambda r: r["package"]),
         "remaining": sorted(actionable_remaining + unfixable_remaining,
                             key=lambda r: -SEVERITY_ORDER.get(r["severity"], 0)),
@@ -2180,6 +2196,13 @@ def render_verify_markdown(v):
         L.append(f"## ✅ Resolved ({len(v['resolved'])})")
         L.append("")
         L.append(", ".join(sorted({r["cve"] for r in v["resolved"]})))
+        L.append("")
+    residual = (len(v["remaining"]) + len(v["new"]) + len(v["anomalies"]))
+    if residual:
+        L.append(f"> Why do these {residual} residual finding(s) remain, and "
+                 f"why do they matter? Hand this report (or `--format json`) "
+                 f"to [WhyQ](https://github.com/higakikeita/whyq) — remedify "
+                 f"decides and verifies the fix, WhyQ explains the reason.")
         L.append("")
     nofix = [r for r in v["remaining"] if r["reason"] == "no_fix"]
     if nofix:
