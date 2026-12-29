@@ -121,7 +121,7 @@ They are complementary: containers with a registry workflow → copa; **hosts, l
 - **Backport detection**: flags vendor backports (`~ubuntu`, `.el9`, `.amzn2`, `+esm`, `+deb`) and explains why the version won't match upstream
 - **Operational hints**: kernel → reboot required; glibc → reboot recommended; OpenSSL → restart linked services
 - **Advisory surfacing**: vendor sources first (USN, RHSA, ALAS, DSA), NVD as fallback, near-duplicates collapsed
-- **Three output formats**: Markdown report, executable shell script, JSON
+- **Four output formats**: Markdown report, executable shell script, JSON, Ansible playbook
 - **Zero dependencies**: single-file Python, stdlib only
 
 ## What you get
@@ -166,6 +166,8 @@ apt-get install --only-upgrade e2fsprogs=1.44.1-1ubuntu1.2 ...
 
 **3. Machine-readable JSON** (`--format json`) — feed it to your ticketing system, chatbot, or AI agent.
 
+**4. An Ansible playbook** (`--format ansible`) — the same plan as tasks you can review, commit, and run through your existing automation.
+
 ## Use from AI agents (MCP)
 
 remedify ships an MCP server (`remedify_mcp.py`, zero dependencies) so AI
@@ -196,8 +198,11 @@ output, every time.
 
 | Option | Values | Default | Purpose |
 |---|---|---|---|
-| `--format` | `markdown` `shell` `json` | `markdown` | Output format |
+| `--format` | `markdown` `shell` `json` `ansible` | `markdown` | Output format |
 | `--min-severity` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | show all | Filter remediation steps (unfixed findings are **never** hidden) |
+| `--fail-on` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | | CI gate: exit with code 2 if any finding at or above this severity exists |
+| `--vex FILE` | OpenVEX file | | Suppress findings marked `not_affected`/`fixed`; repeatable, suppressed findings are listed with their reason |
+| `--ignore FILE` | `.remedifyignore` file | | Suppress by CVE- or package-scoped rules; repeatable, suppressed findings are listed with their reason |
 | `--input` | `auto` `trivy` `grype` `osv` `sysdig-csv` `sysdig-json` | `auto` | Input format |
 | `--context` | `auto` `host` `image` | `auto` | Patch in place (host) vs. rebuild advice (image) |
 | `--baseline BEFORE` | file | | Verify mode: diff BEFORE vs. the after-scan and prove fixes landed |
@@ -206,6 +211,8 @@ output, every time.
 | `--from-sysdig` | | | Fetch runtime results from Sysdig VM API |
 | `--limit` | N | 1 | With `--from-sysdig`: N most recent workloads in one report |
 | `--api-url` / `--result-id` / `--filter` | | | Sysdig API endpoint / specific result / filter |
+| `--insecure` / `--ca-bundle FILE` | | | Skip TLS verification (testing only) / CA bundle for a corporate proxy |
+| `--dump FILE` | file | | Save the raw Sysdig API response JSON (debugging) |
 | `--version` | | | Print version |
 
 Input via file path or stdin (`-`).
@@ -241,8 +248,8 @@ python3 remedify.py examples/trivy-ubuntu.json --format shell > fix.sh
  scan results        parser          normalized        generators          renderers
 ┌────────────┐   ┌───────────┐   ┌──────────────┐   ┌──────────────┐   ┌────────────┐
 │ Trivy JSON │──▶│  one per  │──▶│ Finding      │──▶│ apt / dnf /  │──▶│ markdown   │
-│ Grype JSON │   │  scanner  │   │  pkg,        │   │ apk / zypper │   │ shell      │
-│ OSV/Sysdig │   │           │   │  fix ver,    │   │ + backport   │   │ json       │
+│ Grype JSON │   │  scanner  │   │  pkg,        │   │ apk / zypper │   │ shell/json │
+│ OSV/Sysdig │   │           │   │  fix ver,    │   │ + backport   │   │ ansible    │
 └────────────┘   └───────────┘   │  CVEs, refs  │   │ + hints      │   │ sarif 🔜   │
                                  └──────────────┘   └──────────────┘   └────────────┘
 ```
@@ -266,13 +273,18 @@ Each stage is pluggable: new scanners are parsers, new distros are generators, n
 
 - **Enrichment**: query vendor security data (Ubuntu OVAL/USN, Red Hat CSAF/errata, ALAS) for "not affected / needs-restart" precision
 - **Integration**: GitHub Action, `--format sarif`
-- **Windows**: KB articles / `winget`
+- **Windows**: KB articles / `winget` — see the [research notes](docs/windows-research.md)
 - **Rewrite in Go** once the interface stabilizes (single static binary, same ecosystem as copa/trivy)
 
 ## Non-goals
 
 - remedify does **not** apply patches. It generates the plan; a human (or your automation) executes it. Auto-apply is deliberately out of scope for v0.x.
 - Not a scanner. Bring your own (Trivy/Grype/Sysdig).
+
+## Documentation
+
+- [Adding a scanner parser](docs/adding-a-scanner.md) — the normalized finding shape a new parser must produce
+- [Windows remediation research notes](docs/windows-research.md) — how Windows patching maps onto remedify's concepts
 
 ## Status
 
