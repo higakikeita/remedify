@@ -57,6 +57,8 @@ Vulnerability management is a chain: **detect → prioritize → decide → exec
 
 The output is the decision record: Markdown for humans, shell / Ansible for execution, JSON for systems. Same input, same decision, every time — auditable in a change ticket and reproducible in CI.
 
+Verification lives here too, not in a separate tool: remedify decided the fix, so remedify diffs the before/after scans and proves what closed (`--baseline`). What it does not do is explain *why* the residual findings remain — that is [WhyQ](https://github.com/higakikeita/whyq)'s job, and the verify report hands the residuals over to it explicitly (`explanation_handoff` in JSON).
+
 ## Quick start
 
 ```bash
