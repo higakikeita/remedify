@@ -6,8 +6,8 @@
 [![Zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](remedify.py)
 [![PyPI](https://img.shields.io/pypi/v/remedify.svg)](https://pypi.org/project/remedify/)
 
-> **remedify is a last-mile vulnerability remediation planner.**
-> Detection is a solved problem — plenty of scanners tell you *what* is vulnerable and *which* version fixes it. What every team gets stuck on next is _"how do I actually run that fix, here, on this OS?"_ remedify answers that — deterministically, for whatever scanner you already run.
+> **remedify decides the fix.**
+> Detection is a solved problem — plenty of scanners tell you *what* is vulnerable and *which* version fixes it. The unsolved step is the decision after that: _what exactly do we change, on this OS, in this context — and what do we deliberately leave alone?_ remedify makes that decision deterministically, for whatever scanner you already run, and writes it down as a plan you can review, approve, execute, and verify.
 
 ![remedify demo](docs/remedify-demo.gif)
 
@@ -15,7 +15,7 @@ _90-second walkthrough: a Trivy/Sysdig finding → remedify → the exact `apt`/
 
 After triage, every team hits the same wall: _"so what exact command do I run, on **this** OS, for each of these?"_ — and today the answer is "go read the Ubuntu / RHEL / Amazon Linux docs, package by package, by hand."
 
-**remedify** closes that last-mile gap. It takes vulnerability scan results (Trivy, Grype, OSV-Scanner, or Sysdig — API, JSON, and CSV) and generates concrete, distro-aware remediation:
+**remedify** owns that decision. It takes vulnerability scan results (Trivy, Grype, OSV-Scanner, or Sysdig — API, JSON, and CSV) and decides, per environment, the concrete remediation:
 
 ```
 $ trivy rootfs --format json -o scan.json /
@@ -37,10 +37,25 @@ $ remedify scan.json
 
 ## Why remedify
 
-- **It's its own category — not a scanner add-on.** Input is abstracted across Trivy, Grype, OSV-Scanner, and Sysdig (JSON / CSV / API), plus an MCP server: the scanner is interchangeable, the *plan* is the product. remedify is not "a Trivy tool".
-- **Deterministic, never generative.** remedify never asks an AI to *invent* a fix. Every command is derived from the scanner's fix version and distro packaging rules, so the same input always yields the same plan. AI's job is to *explain* the plan and wire it into your workflow — never to guess the patch. That division of labor is the durable differentiator, and why you can paste the output straight into a change ticket.
+- **It's its own category — not a scanner add-on.** Input is abstracted across Trivy, Grype, OSV-Scanner, and Sysdig (JSON / CSV / API), plus an MCP server: the scanner is interchangeable, the *decision* is the product. remedify is not "a Trivy tool".
+- **Deterministic, never generative.** remedify never asks an AI to *invent* a fix. Every decision is derived from the scanner's fix version and distro packaging rules, so the same input always yields the same plan. AI's job is to *explain* the decision and wire it into your workflow — never to guess the patch. That division of labor is the durable differentiator, and why you can paste the output straight into a change ticket.
 - **Built for the people who triage findings** — Security / SOC / vulnerability-management teams who need to hand developers or SREs the exact remediation, not another list of CVEs.
-- **Scope, honestly.** copa patches container images in place; remedify tells you how to patch *everything else* — hosts, VMs, and images alike — and stops at the plan. It never applies changes itself.
+- **Scope, honestly.** copa patches container images in place; remedify decides how to patch *everything else* — hosts, VMs, and images alike — and stops at the decision. It never applies changes itself.
+
+## The decision remedify makes
+
+Vulnerability management is a chain: **detect → prioritize → decide → execute → verify**. Scanners own detection, risk platforms own prioritization, and configuration tools own execution. remedify owns the missing link — the decision — and closes the loop with verification:
+
+| Decision | What remedify decides |
+|---|---|
+| What to change | The exact package and fixed version, consolidated per source package |
+| How to change it here | The distro-correct command (`apt` / `dnf` / `apk` / `zypper`), or rebuild advice for images and language packages |
+| What else it touches | Service restarts, reboot requirements, EOL / ESM constraints |
+| What to leave alone | Findings with no fix (reported, never dropped) and already-triaged findings suppressed via OpenVEX / ignore-lists, with their reason |
+| In what order | Severity plus runtime signals (KEV, exploit availability, package in use) |
+| Whether it worked | Before/after verify diff, with a CI gate (`--fail-on`) |
+
+The output is the decision record: Markdown for humans, shell / Ansible for execution, JSON for systems. Same input, same decision, every time — auditable in a change ticket and reproducible in CI.
 
 ## Quick start
 
@@ -278,8 +293,8 @@ Each stage is pluggable: new scanners are parsers, new distros are generators, n
 
 ## Non-goals
 
-- remedify does **not** apply patches. It generates the plan; a human (or your automation) executes it. Auto-apply is deliberately out of scope for v0.x.
-- Not a scanner. Bring your own (Trivy/Grype/Sysdig).
+- remedify does **not** apply patches. It makes the decision; a human (or your automation) executes it. Auto-apply is deliberately out of scope for v0.x.
+- Not a scanner, and not a risk-prioritization platform. Bring your own detection (Trivy/Grype/Sysdig) and prioritization; remedify decides the fix.
 
 ## Documentation
 
