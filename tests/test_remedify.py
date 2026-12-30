@@ -792,6 +792,17 @@ class TestRenderers(unittest.TestCase):
         self.assertIn("set -euo pipefail", sh)
         self.assertIn("apt-get update", sh)
 
+    def test_shell_documents_fail_fast_tradeoff(self):
+        # Issue #6 LOW L4: 'set -e' skips everything after the first pin
+        # failure. The generated script itself must say so, before the
+        # 'set -euo pipefail' line takes effect.
+        sh = remedify.render_shell(self.plan)
+        self.assertIn("# Fail-fast:", sh)
+        self.assertIn("later steps are NOT attempted", sh)
+        self.assertIn("re-run", sh)
+        self.assertLess(sh.index("# Fail-fast:"),
+                        sh.index("set -euo pipefail"))
+
     def test_json_roundtrip(self):
         json.loads(remedify.render_json(self.plan))
 
@@ -842,6 +853,40 @@ class TestFamilyResolvedVersionPinning(unittest.TestCase):
         self.assertIn("zypper --non-interactive install ", sh)
         step = plan["steps"][0]
         self.assertIn(f"{step['packages'][0]}={step['fix_version']}", sh)
+
+
+class TestIssue6LowItems(unittest.TestCase):
+    """Issue #6 LOW L1/L2: malformed JSON shapes and AL2023 pkg manager."""
+
+    def test_detect_format_non_dict_result_does_not_raise(self):
+        # L1: "packages" in <int/None> used to raise TypeError; a string
+        # result substring-matched and was misrouted to sysdig-json.
+        for raw in ('{"result": 123}', '{"result": null}',
+                    '{"result": "packages"}', '{"result": ["packages"]}',
+                    '{"result": true}'):
+            self.assertEqual(remedify.detect_input_format(raw), "trivy", raw)
+
+    def test_detect_format_non_dict_top_level_does_not_raise(self):
+        for raw in ("[1, 2, 3]", "[]"):
+            self.assertEqual(remedify.detect_input_format(raw), "trivy", raw)
+
+    def test_detect_format_sysdig_json_still_detected(self):
+        self.assertEqual(
+            remedify.detect_input_format('{"result": {"packages": []}}'),
+            "sysdig-json")
+        self.assertEqual(
+            remedify.detect_input_format('{"packages": []}'), "sysdig-json")
+
+    def test_amazon_linux_2023_uses_dnf(self):
+        # L2: startswith("2") misclassified AL2023 as yum.
+        for name in ("2023", "2023.4.20240528", "2023 (Amazon Linux)", ""):
+            self.assertEqual(
+                remedify.detect_pkg_manager("amazon", name), "dnf", name)
+
+    def test_amazon_linux_2_still_uses_yum(self):
+        for name in ("2", "2.0", "2.0.20240131.0", "2 (Karoo)"):
+            self.assertEqual(
+                remedify.detect_pkg_manager("amazon", name), "yum", name)
 
 
 if __name__ == "__main__":

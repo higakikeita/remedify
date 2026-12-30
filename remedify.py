@@ -275,7 +275,10 @@ def detect_pkg_manager(family: str, os_name: str):
     if f in APT_FAMILIES:
         return "apt"
     if f in DNF_FAMILIES:
-        if f == "amazon" and str(os_name).strip().startswith("2"):
+        # Amazon Linux 2 ("2", "2.0", "2 (Karoo)") uses yum; AL2023 and
+        # later use dnf. A plain startswith("2") would misclassify "2023".
+        if f == "amazon" and re.match(
+                r"2(?:\.0+(?:\.\d+)*)?(?:\s|\(|$)", _s(os_name).strip()):
             return "yum"
         return "dnf"
     if f in APK_FAMILIES:
@@ -1278,20 +1281,29 @@ def fetch_sysdig(api_url: str, token: str, result_id: str = None, filter_expr: s
 
 def detect_input_format(raw: str):
     stripped = raw.lstrip()
-    if stripped.startswith("{"):
+    if stripped[:1] in ("{", "["):
         try:
             data = json.loads(raw)
         except ValueError:
+            return "trivy"
+        if not isinstance(data, dict):
+            # JSON array/scalar top level: no known scan shape. Fall back
+            # to "trivy" so callers fail cleanly (missing 'Results')
+            # instead of feeding JSON to the CSV parser.
             return "trivy"
         if "Results" in data:
             return "trivy"
         if "matches" in data:
             return "grype"
-        if isinstance(data, dict) and isinstance(data.get("results"), list) and \
+        if isinstance(data.get("results"), list) and \
                 any(isinstance(r, dict) and "packages" in r
                     for r in data["results"]):
             return "osv"
-        if "packages" in data.get("result", data):
+        # "result" may be any JSON value in malformed/foreign input;
+        # only a dict can carry Sysdig's "packages" key. (`in` on an
+        # int/None raises TypeError, on a str it substring-matches.)
+        result = data.get("result", data)
+        if isinstance(result, dict) and "packages" in result:
             return "sysdig-json"
         return "trivy"
     return "sysdig-csv"
@@ -1903,6 +1915,13 @@ def render_shell(plan):
         "# Review before running. Run as root or with sudo.",
         "# These commands are derived from scan input; package identifiers are",
         "# validated against distro naming rules before being emitted here.",
+        # Issue #6 LOW L4: document the fail-fast trade-off in the artifact
+        # itself, where the operator running it will actually see it.
+        "# Fail-fast: 'set -e' stops this script at the first failing command,",
+        "# so later steps are NOT attempted after a failure. That is deliberate",
+        "# -- a half-applied plan should not silently continue past an error.",
+        "# Fix or remove the failing step, then re-run; steps that already",
+        "# succeeded are safe to run again (pinned installs are no-ops).",
         "set -euo pipefail",
         "",
     ]
