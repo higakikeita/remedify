@@ -138,7 +138,7 @@ jobs:
           format: json
           output: trivy.json
       - name: Remediation plan
-        uses: higakikeita/remedify@main
+        uses: higakikeita/remedify@v0.13.0
         with:
           scan-file: trivy.json
           min-severity: HIGH     # optional: filter fix steps
