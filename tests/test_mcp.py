@@ -60,6 +60,26 @@ class TestMcpServer(unittest.TestCase):
         plan = json.loads(out[1]["result"]["content"][0]["text"])
         self.assertEqual(plan["target"], "myapp:1.0")
 
+    def test_generate_plan_from_osv_content(self):
+        # Issue #6 LOW L3: OSV-Scanner JSON used to fall through to the
+        # Sysdig CSV parser in the MCP server (CLI already handled it).
+        with open(os.path.join(EXAMPLES, "osv-scanner.json"),
+                  encoding="utf-8") as f:
+            scan = f.read()
+        out = rpc(INIT, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "generate_remediation_plan",
+                                    "arguments": {"scan_content": scan,
+                                                  "format": "json"}}})
+        result = out[1]["result"]
+        self.assertFalse(result["isError"], result)
+        plan = json.loads(result["content"][0]["text"])
+        self.assertEqual(plan["target"], "myapp:1.0")
+        self.assertEqual(plan["pkg_manager"], "apt")  # Ubuntu:22.04
+        step = next(s for s in plan["steps"] if "libssl3" in s["packages"])
+        self.assertEqual(step["command"],
+                         "apt-get install --only-upgrade "
+                         "libssl3=3.0.2-0ubuntu1.18")
+
     def test_missing_args_is_clean_error(self):
         out = rpc(INIT, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                          "params": {"name": "generate_remediation_plan",

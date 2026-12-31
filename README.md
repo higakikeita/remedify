@@ -181,6 +181,12 @@ apt-get update
 apt-get install --only-upgrade e2fsprogs=1.44.1-1ubuntu1.2 ...
 ```
 
+The script is **fail-fast** (`set -euo pipefail`): the first failing command
+stops it, and later steps are not attempted. That is deliberate — a
+half-applied plan should not silently continue past an error. Fix or remove
+the failing step, then re-run the script; steps that already succeeded are
+safe to run again, because the pinned installs become no-ops.
+
 **3. Machine-readable JSON** (`--format json`) — feed it to your ticketing system, chatbot, or AI agent.
 
 **4. An Ansible playbook** (`--format ansible`) — the same plan as tasks you can review, commit, and run through your existing automation.

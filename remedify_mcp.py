@@ -34,8 +34,9 @@ TOOLS = [
             "remediation plan: per-distro fix commands (apt/yum/dnf/apk/zypper), "
             "vendor-backport explanations, reboot/service-restart hints, "
             "language-package (Java/npm/Go/...) rebuild instructions, and a "
-            "'no fix available' section. Accepts Trivy JSON, Grype JSON, Sysdig "
-            "scan-result JSON, or Sysdig report CSV (auto-detected)."
+            "'no fix available' section. Accepts Trivy JSON, Grype JSON, "
+            "OSV-Scanner JSON, Sysdig scan-result JSON, or Sysdig report "
+            "CSV (auto-detected)."
         ),
         "inputSchema": {
             "type": "object",
@@ -133,6 +134,9 @@ def tool_generate(args):
         parsed = remedify.parse_trivy(json.loads(raw))
     elif fmt == "grype":
         parsed = remedify.parse_grype(json.loads(raw))
+    elif fmt == "osv":
+        parsed = remedify.parse_osv(json.loads(raw),
+                                     os_override=args.get("os"))
     elif fmt == "sysdig-json":
         parsed = remedify.parse_sysdig_json(json.loads(raw))
     else:
