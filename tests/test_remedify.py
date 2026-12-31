@@ -493,7 +493,7 @@ class TestParserNullSafety(unittest.TestCase):
     def test_severity_variants(self):
         self.assertEqual(remedify._sysdig_severity("high"), "HIGH")
         self.assertEqual(remedify._sysdig_severity({"value": "Critical"}), "CRITICAL")
-        self.assertEqual(remedify._sysdig_severity(0), "CRITICAL")
+        self.assertEqual(remedify._sysdig_severity(0), "UNKNOWN")  # #20: unverified numeric scale
         self.assertEqual(remedify._sysdig_severity(None), "UNKNOWN")
         self.assertEqual(remedify._sysdig_severity(True), "UNKNOWN")
         self.assertEqual(remedify._sysdig_severity([]), "UNKNOWN")
