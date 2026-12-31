@@ -347,6 +347,7 @@ Each stage is pluggable: new scanners are parsers, new distros are generators, n
 
 ## Documentation
 
+- [Decision record](docs/decision-record.md) — the `decision_record` in `--format json`: decision_id, provenance, left-alone reasons, approval/execution/verify slots
 - [Adding a scanner parser](docs/adding-a-scanner.md) — the normalized finding shape a new parser must produce
 - [Windows remediation research notes](docs/windows-research.md) — how Windows patching maps onto remedify's concepts
 

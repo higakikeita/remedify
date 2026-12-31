@@ -22,6 +22,7 @@ Stdlib only. No dependencies.
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import os
@@ -1381,6 +1382,10 @@ def parse_scan_file(path, input_fmt="auto", os_override=None):
         parsed = parse_sysdig_json(data, os_override=os_override)
     else:
         parsed = parse_sysdig_csv(raw, os_override=os_override)
+    # Provenance for the decision record (#26): hash of the exact input
+    # bytes we were given, so a decision can be tied back to its scan.
+    parsed["input_format"] = fmt
+    parsed["input_sha256"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     return parsed
 
 
@@ -1708,6 +1713,8 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
         "unclassified": unclassified,
         "suppressed": parsed.get("suppressed", []),
         "rejected": parsed.get("rejected", []),
+        "input_format": parsed.get("input_format"),
+        "input_sha256": parsed.get("input_sha256"),
     }
 
 
@@ -2210,7 +2217,133 @@ def render_shell(plan):
     return "\n".join(lines)
 
 
+DECISION_RECORD_SCHEMA_VERSION = 1
+
+_SCANNER_BY_INPUT_FORMAT = {
+    "trivy": "Trivy", "grype": "Grype", "osv": "OSV-Scanner",
+    "sysdig-json": "Sysdig", "sysdig-csv": "Sysdig", "sysdig-api": "Sysdig",
+}
+
+
+def _canonical_json(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
+
+
+def decision_record(plan):
+    """The decision remedify made, as a referenceable record (#26).
+
+    Deterministic: decision_id is derived from the record content only
+    (no timestamps, no randomness), so the same scan in the same context
+    always yields the same ID. Approval / execution / verify outcomes are
+    deliberately NOT filled in by remedify — they are null slots that a
+    change ticket, CI job, or a future ledger tool can attach by ID
+    without changing the decision itself.
+    """
+    def side_effects(step):
+        hints = " ".join(step.get("hints", [])).lower()
+        return {
+            "reboot": "reboot" in hints,
+            "service_restart": "restart" in hints,
+            "eol_warning": plan.get("eol_warning"),
+        }
+
+    def rationale(step):
+        return {
+            "severity": step.get("severity"),
+            "kev": bool(step.get("kev")),
+            "exploitable": bool(step.get("exploitable")),
+            "in_use": bool(step.get("in_use")),
+            "ordering": "severity, then KEV > exploitable > in-use",
+        }
+
+    steps = []
+    for step in plan.get("steps", []):
+        steps.append({
+            "kind": "os",
+            "packages": step.get("packages", []),
+            "installed": step.get("installed"),
+            "fix_version": step.get("fix_version"),
+            "command": step.get("command"),
+            "cves": step.get("cves", []),
+            "side_effects": side_effects(step),
+            "rationale": rationale(step),
+        })
+    for step in plan.get("app_steps", []):
+        steps.append({
+            "kind": "app",
+            "ecosystem": step.get("ecosystem"),
+            "packages": [step.get("package")],
+            "installed": step.get("installed"),
+            "fix_version": step.get("fix_version"),
+            "command": step.get("action"),
+            "cves": step.get("cves", []),
+            "side_effects": {"reboot": False, "service_restart": False,
+                             "rebuild_required": True,
+                             "eol_warning": plan.get("eol_warning")},
+            "rationale": rationale(step),
+        })
+
+    left_alone = []
+    for u in plan.get("unfixed", []):
+        left_alone.append({
+            "package": u.get("package"), "cves": u.get("cves", []),
+            "severity": u.get("severity"), "reason": "no_fix_available",
+            "detail": u.get("status_label"),
+        })
+    for entry in plan.get("suppressed", []):
+        left_alone.append({
+            "package": entry.get("package"),
+            "cves": [entry.get("cve")] if entry.get("cve") else [],
+            "severity": entry.get("severity"), "reason": "suppressed",
+            "detail": entry.get("reason"), "source": entry.get("source"),
+        })
+    for u in plan.get("unclassified", []):
+        left_alone.append({
+            "package": u.get("package"), "cves": u.get("cves", []),
+            "severity": u.get("severity"), "reason": "unclassified_ecosystem",
+            "detail": u.get("ecosystem"),
+        })
+    for r in plan.get("rejected", []):
+        left_alone.append({
+            "package": r.get("package"), "cves": r.get("cves", []),
+            "severity": None, "reason": "rejected_unsafe_input",
+            "detail": r.get("reason"),
+        })
+
+    input_format = plan.get("input_format")
+    input_sha256 = plan.get("input_sha256")
+    record = {
+        "schema_version": DECISION_RECORD_SCHEMA_VERSION,
+        "provenance": {
+            "input_format": input_format,
+            "scanner": _SCANNER_BY_INPUT_FORMAT.get(input_format),
+            "target": plan.get("target"),
+            "os": plan.get("os"),
+            "context": plan.get("context"),
+            "pkg_manager": plan.get("pkg_manager"),
+            "input_sha256": input_sha256,
+            "input_hash_basis": (
+                "sha256 of the raw input bytes"
+                if input_sha256 else
+                "unavailable (plan built without input bytes); "
+                "decision_id falls back to plan content"),
+        },
+        "decision": {"steps": steps},
+        "left_alone": left_alone,
+        "references": {"approval": None, "execution": None, "verify": None},
+    }
+    digest = hashlib.sha256(_canonical_json(record).encode("utf-8")).hexdigest()
+    record["decision_id"] = f"sha256:{digest}"
+    return record
+
+
 def render_json(plan):
+    # Additive only: existing keys are untouched; plans gain a
+    # decision_record (#26). Verify results are not plans and pass through.
+    if isinstance(plan, dict) and "steps" in plan and "target" in plan:
+        plan = dict(plan)
+        plan["decision_record"] = decision_record(plan)
     return json.dumps(plan, indent=2, ensure_ascii=False)
 
 
@@ -2634,8 +2767,14 @@ def main():
             with open(args.dump, "w", encoding="utf-8") as f:
                 json.dump(data_list[0] if len(data_list) == 1 else data_list, f, indent=2)
             print(f"info: raw API response saved to {args.dump}", file=sys.stderr)
-        parsed_list = [parse_sysdig_json(d, os_override=args.os_override)
-                       for d in data_list]
+        parsed_list = []
+        for d in data_list:
+            parsed = parse_sysdig_json(d, os_override=args.os_override)
+            parsed["input_format"] = "sysdig-api"
+            parsed["input_sha256"] = hashlib.sha256(
+                json.dumps(d, sort_keys=True, ensure_ascii=False)
+                .encode("utf-8")).hexdigest()
+            parsed_list.append(parsed)
     else:
         if not args.scan:
             sys.exit("error: provide a scan file (or '-' for stdin), "
@@ -2663,8 +2802,11 @@ def main():
         if len(plans) == 1:
             print(render_json(plans[0]))
         else:
-            print(json.dumps({"fleet_summary": fleet, "plans": plans},
-                             indent=2, ensure_ascii=False))
+            print(json.dumps(
+                {"fleet_summary": fleet,
+                 "plans": [dict(plan, decision_record=decision_record(plan))
+                           for plan in plans]},
+                indent=2, ensure_ascii=False))
     elif args.format == "shell":
         parts = []
         if fleet:
