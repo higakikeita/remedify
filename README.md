@@ -111,6 +111,46 @@ Zero-dependency: the plugin is the same single Python file, so it installs on an
 
 No dependencies — any Python 3.9+ runs it as-is.
 
+## As a GitHub Action
+
+Drop remedify into CI: scan with Trivy, and the remediation plan lands as a
+PR comment (updated in place on every push, not re-posted) and in the Job
+Summary. Optionally gate the job on severity.
+
+```yaml
+name: vulnerability remediation plan
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write   # for the PR comment
+
+jobs:
+  remedify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan with Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: image
+          image-ref: my-app:${{ github.sha }}
+          format: json
+          output: trivy.json
+      - name: Remediation plan
+        uses: higakikeita/remedify@main
+        with:
+          scan-file: trivy.json
+          min-severity: HIGH     # optional: filter fix steps
+          fail-on: CRITICAL      # optional: fail the job on CRITICAL+
+          # comment: "false"     # optional: Job Summary only, no PR comment
+```
+
+Inputs: `scan-file` (required; Trivy/Grype/OSV-Scanner/Sysdig, auto-detected),
+`min-severity`, `fail-on`, `comment` (default `true`), `github-token`
+(default `${{ github.token }}`). The plan is also available outside Actions
+via `python3 remedify.py scan.json --format pr-comment`.
+
 ## Why not just use copa?
 
 [Copacetic](https://project-copacetic.github.io/copacetic/website/) is excellent — for **container images**. It patches an image directly by adding a patch layer, no rebuild needed. remedify covers what copa doesn't:
@@ -221,7 +261,7 @@ output, every time.
 
 | Option | Values | Default | Purpose |
 |---|---|---|---|
-| `--format` | `markdown` `shell` `json` `ansible` | `markdown` | Output format |
+| `--format` | `markdown` `shell` `json` `ansible` `pr-comment` | `markdown` | Output format |
 | `--min-severity` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | show all | Filter remediation steps (unfixed findings are **never** hidden) |
 | `--fail-on` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | | CI gate: exit with code 2 if any finding at or above this severity exists |
 | `--vex FILE` | OpenVEX file | | Suppress findings marked `not_affected`/`fixed`; repeatable, suppressed findings are listed with their reason |

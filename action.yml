@@ -1,0 +1,106 @@
+name: remedify
+description: >-
+  Turn a vulnerability scan (Trivy/Grype/OSV-Scanner/Sysdig) into a
+  deterministic remediation plan, posted as a PR comment and Job Summary.
+author: Keita Higaki
+branding:
+  icon: tool
+  color: orange
+
+inputs:
+  scan-file:
+    description: >-
+      Path to the scan result file (Trivy/Grype/OSV-Scanner JSON or Sysdig
+      JSON/CSV; format is auto-detected).
+    required: true
+  min-severity:
+    description: Only include fix steps at or above this severity.
+    required: false
+    default: UNKNOWN
+  fail-on:
+    description: >-
+      Fail the job (exit 2) if any finding at or above this severity exists
+      (LOW/MEDIUM/HIGH/CRITICAL). Empty disables the gate. The comment and
+      Job Summary are still posted before the job fails.
+    required: false
+    default: ""
+  comment:
+    description: >-
+      Post/update the remediation plan as a PR comment (pull_request events
+      only). Requires pull-requests: write permission.
+    required: false
+    default: "true"
+  github-token:
+    description: Token used to post the PR comment.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Generate remediation plan
+      id: plan
+      shell: bash
+      env:
+        SCAN_FILE: ${{ inputs.scan-file }}
+        MIN_SEVERITY: ${{ inputs.min-severity }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -uo pipefail
+        args=("$SCAN_FILE" --format pr-comment --min-severity "$MIN_SEVERITY")
+        if [ -n "$FAIL_ON" ]; then
+          args+=(--fail-on "$FAIL_ON")
+        fi
+        # remedify is zero-dependency Python 3.9+; the runner's python3 is
+        # enough, no setup step needed.
+        set +e
+        python3 "$GITHUB_ACTION_PATH/remedify.py" "${args[@]}" \
+          > "$RUNNER_TEMP/remedify-pr-comment.md"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then
+          echo "::error::remedify failed with exit code $code"
+          cat "$RUNNER_TEMP/remedify-pr-comment.md" || true
+          exit "$code"
+        fi
+        cat "$RUNNER_TEMP/remedify-pr-comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upsert PR comment
+      # Fork PRs get a read-only token; don't fail the job if commenting is
+      # not permitted — the Job Summary above still carries the plan.
+      if: >-
+        github.event_name == 'pull_request' &&
+        inputs.comment == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        marker='<!-- remedify:pr-comment -->'
+        existing_id="$(gh api --paginate \
+          "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+          --jq ".[] | select(.body | contains(\"$marker\")) | .id" \
+          | head -n 1)"
+        if [ -n "$existing_id" ]; then
+          gh api --method PATCH \
+            "repos/$GITHUB_REPOSITORY/issues/comments/$existing_id" \
+            -F "body=@$RUNNER_TEMP/remedify-pr-comment.md" > /dev/null
+          echo "Updated remedify comment $existing_id"
+        else
+          gh api --method POST \
+            "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            -F "body=@$RUNNER_TEMP/remedify-pr-comment.md" > /dev/null
+          echo "Posted remedify comment"
+        fi
+
+    - name: Enforce fail-on gate
+      if: steps.plan.outputs.exit-code == '2'
+      shell: bash
+      env:
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        echo "::error::remedify: findings at or above $FAIL_ON exist (see PR comment / Job Summary)"
+        exit 2

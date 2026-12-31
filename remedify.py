@@ -1906,6 +1906,166 @@ def render_markdown(plan):
 
     return "\n".join(lines)
 
+PR_COMMENT_MARKER = "<!-- remedify:pr-comment -->"
+PR_COMMENT_MAX_STEPS = 20
+PR_COMMENT_MAX_LISTED = 10
+
+
+def _md_cell(text):
+    """Escape untrusted scan-derived text for a Markdown table cell."""
+    return (str(text).replace("\\", "\\\\").replace("|", "\\|")
+            .replace("`", "'").replace("\r", " ").replace("\n", " "))
+
+
+def _restart_note(step):
+    hints = " ".join(step.get("hints", [])).lower()
+    if "reboot" in hints:
+        return "🔁 reboot"
+    if "restart" in hints:
+        return "↻ restart service"
+    return "—"
+
+
+def render_pr_comment(plan):
+    """Compact Markdown for a GitHub PR comment / Job Summary.
+
+    Same decision as render_markdown, sized for a comment thread: summary
+    first, a capped step table, commands folded into <details>, and the
+    no-fix / suppressed / unclassified buckets kept with their reasons —
+    never silently dropped. The leading marker lets the GitHub Action
+    upsert this comment instead of posting a new one on every push.
+    """
+    steps = plan["steps"]
+    app_steps = plan["app_steps"]
+    unfixed = plan["unfixed"]
+    suppressed = plan.get("suppressed") or []
+    unclassified = plan.get("unclassified") or []
+    rejected = plan.get("rejected") or []
+    severities = [s["severity"] for s in
+                  steps + app_steps + unfixed + unclassified]
+    worst = max(severities, key=lambda s: SEVERITY_ORDER.get(s, 0),
+                default=None)
+
+    lines = [PR_COMMENT_MARKER, "## 🛠️ remedify: remediation plan", ""]
+    summary = [f"**Target**: `{_md_cell(plan['target'])}`",
+               f"**OS**: {_md_cell(plan['os'])}",
+               f"**Fix steps**: {len(steps)} "
+               f"({len(plan['items'])} OS packages)"]
+    if app_steps:
+        summary.append(f"**App dependencies (rebuild)**: {len(app_steps)}")
+    summary.append(f"**No fix available**: {len(unfixed)}")
+    if suppressed:
+        summary.append(f"**Suppressed (triaged)**: {len(suppressed)}")
+    if worst:
+        summary.append(f"**Highest severity**: `{worst}`")
+    lines.append(" · ".join(summary))
+    lines.append("")
+    if plan["eol_warning"]:
+        lines.append(f"> ⚠️ **EOL**: {plan['eol_warning']}")
+        lines.append("")
+    if plan["third_party"]:
+        lines.append(f"> ℹ️ Third-party image (built by "
+                     f"{plan['third_party']}): prefer upgrading to the "
+                     f"newest vendor tag; commands below are reference.")
+        lines.append("")
+    elif plan.get("context") == "image" and steps:
+        lines.append("> 🏗️ Container image: update the Dockerfile/base "
+                     "image and rebuild — don't patch a running container.")
+        lines.append("")
+
+    if steps:
+        lines.append("| Package | Installed → Fix | Severity | Restart |")
+        lines.append("|---|---|---|---|")
+        for step in steps[:PR_COMMENT_MAX_STEPS]:
+            pkgs = ", ".join(f"`{_md_cell(p)}`" for p in step["packages"])
+            badges = _priority_badges(step)
+            sev = f"`{step['severity']}`"
+            if badges:
+                sev += " 🚨 " + _md_cell(", ".join(badges))
+            lines.append(
+                f"| {pkgs} | `{_md_cell(step['installed'])}` → "
+                f"`{_md_cell(step['fix_version'])}` | {sev} | "
+                f"{_restart_note(step)} |")
+        if len(steps) > PR_COMMENT_MAX_STEPS:
+            lines.append("")
+            lines.append(f"_…and {len(steps) - PR_COMMENT_MAX_STEPS} more "
+                         f"step(s) not shown (highest severity first). Run "
+                         f"`remedify.py <scan> --format markdown` for the "
+                         f"full plan._")
+        lines.append("")
+        commands = [s["command"] for s in steps[:PR_COMMENT_MAX_STEPS]
+                    if s["command"]]
+        if commands:
+            lines.append("<details><summary>Fix commands</summary>")
+            lines.append("")
+            lines.append("```bash")
+            if plan["preamble"]:
+                lines.append(plan["preamble"])
+            lines.extend(commands)
+            lines.append("```")
+            lines.append("")
+            lines.append("</details>")
+            lines.append("")
+    elif not app_steps:
+        lines.append("✅ No remediation steps — nothing to fix at the "
+                     "selected severity.")
+        lines.append("")
+
+    if app_steps:
+        lines.append("**Application dependencies (update + rebuild):**")
+        lines.append("")
+        for step in app_steps[:PR_COMMENT_MAX_LISTED]:
+            lines.append(
+                f"- `{_md_cell(step['package'])}` ({step['ecosystem']}) "
+                f"`{_md_cell(step['installed'])}` → "
+                f"`{_md_cell(step['fix_version'])}` "
+                f"`{step['severity']}` — {_md_cell(step['action'])}")
+        if len(app_steps) > PR_COMMENT_MAX_LISTED:
+            lines.append(f"- _…and {len(app_steps) - PR_COMMENT_MAX_LISTED} "
+                         f"more_")
+        lines.append("")
+
+    def _bucket(title, entries, fmt):
+        if not entries:
+            return
+        lines.append(f"**{title} ({len(entries)}):**")
+        lines.append("")
+        for e in entries[:PR_COMMENT_MAX_LISTED]:
+            lines.append(fmt(e))
+        if len(entries) > PR_COMMENT_MAX_LISTED:
+            lines.append(f"- _…and {len(entries) - PR_COMMENT_MAX_LISTED} "
+                         f"more (see full markdown report)_")
+        lines.append("")
+
+    _bucket("No fix available — mitigate or accept with justification",
+            unfixed,
+            lambda u: (f"- `{_md_cell(u['package'])}` `{u['severity']}` "
+                       f"({', '.join(u['cves'])}) — "
+                       f"{_md_cell(u['status_label'])}"))
+    _bucket("Unclassified — manual review, no command generated",
+            unclassified,
+            lambda u: (f"- `{_md_cell(u['package'])}` ({u['ecosystem']}) "
+                       f"`{u['severity']}` ({', '.join(u['cves'])})"
+                       + (f" — fix: `{_md_cell(u['fix_version'])}`"
+                          if u["fix_version"] else "")))
+    _bucket("Suppressed — already triaged, kept for audit", suppressed,
+            lambda s: (f"- `{_md_cell(s['package'])}` `{s['cve']}` "
+                       f"{s['severity']} — {_md_cell(s['reason'])} "
+                       f"_[{_md_cell(s['source'])}]_"))
+    _bucket("Rejected — unsafe scan input, not turned into commands",
+            rejected,
+            lambda r: f"- `{_md_cell(r['package'])}` — {_md_cell(r['reason'])}")
+
+    lines.append("**Verify the fix landed:** re-scan after applying, then "
+                 "`python3 remedify.py --baseline before.json after.json` "
+                 "diffs the two scans and reports what closed, what "
+                 "remains, and what is new.")
+    lines.append("")
+    lines.append(f"<sub>Generated by remedify v{__version__} — deterministic "
+                 f"plan, same input → same output. remedify decides the "
+                 f"fix; it does not apply it.</sub>")
+    return "\n".join(lines)
+
 
 def render_shell(plan):
     lines = [
@@ -2337,7 +2497,7 @@ def main():
     ap.add_argument("scan", nargs="?", default=None,
                     help="Path to Trivy JSON, Sysdig scan-result JSON, or Sysdig CSV "
                          "export ('-' for stdin). Omit when using --from-sysdig.")
-    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible"],
+    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible", "pr-comment"],
                     default="markdown")
     ap.add_argument("--min-severity", default="UNKNOWN",
                     choices=["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"])
@@ -2465,6 +2625,8 @@ def main():
                              if not l.startswith("#!") and l != "set -euo pipefail")
             parts.append(f"# {'=' * 60}\n{body}")
         print("\n\n".join(parts))
+    elif args.format == "pr-comment":
+        print("\n\n---\n\n".join(render_pr_comment(plan) for plan in plans))
     elif args.format == "ansible":
         print("---\n" + "\n".join(render_ansible(plan) for plan in plans), end="")
     else:
