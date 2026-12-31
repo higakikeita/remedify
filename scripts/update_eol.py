@@ -16,8 +16,13 @@ import os
 import sys
 import urllib.request
 
-# family product-slug on endoflife.date -> kept in sync with ENDOFLIFE_PRODUCTS
-PRODUCTS = ["ubuntu", "debian", "amazon-linux", "centos", "alpine", "rhel"]
+# product slugs on endoflife.date -> kept in sync with the values of
+# ENDOFLIFE_PRODUCTS in remedify.py (every slug mapped there must be
+# vendored here, or that family has no offline EOL data). wolfi/chainguard
+# have no endoflife.date product and are deliberately absent.
+PRODUCTS = ["ubuntu", "debian", "amazon-linux", "centos", "alpine", "rhel",
+            "fedora", "rocky-linux", "almalinux", "oracle-linux",
+            "opensuse", "sles", "photon"]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "eol_data.json")
 

@@ -334,12 +334,17 @@ Input via file path or stdin (`-`).
 | Family | Package manager | Backport detection | EOL detection |
 |---|---|---|---|
 | Ubuntu / Debian | `apt` | ✅ (`~ubuntu`, `+deb`, `+esm`) | ✅ (ESM guidance) |
-| RHEL / Rocky / Alma / Oracle / Fedora | `dnf` | ✅ (`.el9`) | — |
+| RHEL / Rocky / Alma / Oracle / Fedora | `dnf` | ✅ (`.el9`) | ✅ |
 | CentOS | `dnf` | ✅ | ✅ (migration guidance) |
-| Amazon Linux | `yum` (AL2) / `dnf` | ✅ (`.amzn2`) | ✅ (AL1) |
-| Alpine | `apk` | — | — |
-| SUSE / openSUSE | `zypper` | — | — |
+| Amazon Linux | `yum` (AL2) / `dnf` | ✅ (`.amzn2`) | ✅ |
+| Alpine / Wolfi / Chainguard | `apk` | — | ✅ Alpine; Wolfi/Chainguard are rolling (no EOL data — reported as unknown, not guessed) |
+| SUSE / openSUSE Leap | `zypper` | — | ✅ |
+| Photon OS | — (findings listed, no commands) | — | ✅ |
 | Anything else | — | degrades gracefully: findings listed without commands | |
+
+EOL detection reads a vendored [endoflife.date](https://endoflife.date)
+snapshot (`eol_data.json`, 13 products, refreshed weekly by CI) — fully
+offline at runtime. `--check-eol` switches to a live lookup.
 
 Try it with the bundled examples:
 

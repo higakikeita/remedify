@@ -42,7 +42,8 @@ APT_FAMILIES = {"debian", "ubuntu"}
 DNF_FAMILIES = {"redhat", "rhel", "centos", "rocky", "almalinux", "alma",
                 "oracle", "fedora", "amazon"}
 APK_FAMILIES = {"alpine", "wolfi", "chainguard"}
-ZYPPER_FAMILIES = {"suse", "opensuse", "sles", "opensuse-leap", "opensuse-tumbleweed"}
+ZYPPER_FAMILIES = {"suse", "opensuse", "sles", "opensuse-leap",
+                   "opensuse.leap", "opensuse-tumbleweed"}
 
 # Vendor backport markers embedded in package versions
 BACKPORT_PATTERNS = [
@@ -338,11 +339,21 @@ def detect_backport(version: str):
 # (scripts/update_eol.py). The hardcoded EOL_VERSIONS above is the ultimate
 # fallback if the snapshot is missing. --check-eol adds a live network lookup.
 
+# Scanner family spelling -> endoflife.date product slug. Every slug here
+# must be vendored in eol_data.json (scripts/update_eol.py PRODUCTS) or the
+# offline path silently has no data for that family. wolfi/chainguard have
+# no endoflife.date product (rolling releases) — deliberately absent, so
+# they report "unknown" rather than a guessed EOL.
 ENDOFLIFE_PRODUCTS = {
     "ubuntu": "ubuntu", "debian": "debian", "alpine": "alpine",
     "centos": "centos", "redhat": "rhel", "rhel": "rhel",
-    "amazon": "amazon-linux", "rocky": "rocky-linux", "almalinux": "almalinux",
-    "fedora": "fedora", "opensuse": "opensuse", "suse": "sles",
+    "amazon": "amazon-linux", "rocky": "rocky-linux",
+    "rockylinux": "rocky-linux", "almalinux": "almalinux",
+    "alma": "almalinux", "oracle": "oracle-linux",
+    "oraclelinux": "oracle-linux", "fedora": "fedora",
+    "opensuse": "opensuse", "opensuse-leap": "opensuse",
+    "opensuse.leap": "opensuse", "suse": "sles", "sles": "sles",
+    "photon": "photon",
 }
 
 _VENDORED_EOL = None
@@ -528,7 +539,13 @@ def detect_eol_live(family, os_name, today=None):
 BASE_IMAGE_NAMES = {
     "ubuntu": "ubuntu", "debian": "debian", "alpine": "alpine",
     "amazon": "amazonlinux", "centos": "centos", "fedora": "fedora",
-    "rocky": "rockylinux", "almalinux": "almalinux",
+    "rocky": "rockylinux", "rockylinux": "rockylinux",
+    "almalinux": "almalinux", "alma": "almalinux",
+    "oracle": "oraclelinux", "oraclelinux": "oraclelinux",
+    "opensuse": "opensuse/leap", "opensuse-leap": "opensuse/leap",
+    "opensuse.leap": "opensuse/leap", "photon": "photon",
+    # RHEL/SLES have no plain Docker Hub base image (UBI / registry.suse.com
+    # with different tagging) — recommend the cycle only, not a guessed tag.
 }
 
 
@@ -600,9 +617,20 @@ def base_image_recommendation(family, os_name, today=None, cycles=None):
             continue  # LTS only for a base image
         candidates.append(cycle)
     if not candidates:
-        return dict(base, status="none_supported",
-                    reason=(f"no newer supported {fam} release in the EOL "
-                            f"snapshot — migrate to a supported distribution"))
+        current_cycle = next(
+            (c for c in known
+             if version == _s(c["cycle"])
+             or version.startswith(_s(c["cycle"]) + ".")
+             or _s(c["cycle"]) == version.split(".")[0]), None)
+        if current_cycle is not None and not _cycle_eol_past(current_cycle,
+                                                             today):
+            reason = (f"{fam} {version} is already the newest supported "
+                      f"release in the EOL snapshot — no newer base image "
+                      f"to recommend")
+        else:
+            reason = (f"no newer supported {fam} release in the EOL "
+                      f"snapshot — migrate to a supported distribution")
+        return dict(base, status="none_supported", reason=reason)
     best = min(candidates, key=lambda c: _cycle_key(c["cycle"]))
     cycle = _s(best["cycle"])
     return dict(base, status="recommended",
@@ -1126,9 +1154,16 @@ def parse_os_string(os_string: str):
     family = parts[0].lower()
     if family in ("red", "redhat") and len(parts) > 1 and parts[1].lower() == "hat":
         family, parts = "redhat", [p for p in parts if p.lower() != "hat"]
+    if family in ("oracle", "rocky", "alma", "amazon") and len(parts) > 1 \
+            and parts[1].lower() == "linux":
+        parts = [parts[0]] + parts[2:]  # "Oracle Linux 7.9" -> oracle 7.9
     name = " ".join(parts[1:])
     # normalize common vendor spellings
-    family = {"rhel": "redhat", "amazonlinux": "amazon", "amzn": "amazon"}.get(family, family)
+    family = {"rhel": "redhat", "amazonlinux": "amazon", "amzn": "amazon",
+              "rockylinux": "rocky", "rocky-linux": "rocky",
+              "oraclelinux": "oracle", "oracle-linux": "oracle",
+              "alma": "almalinux",
+              "opensuse/leap": "opensuse-leap"}.get(family, family)
     return family, name
 
 
