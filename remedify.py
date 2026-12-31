@@ -2348,6 +2348,176 @@ def render_json(plan):
 
 
 # ---------------------------------------------------------------------------
+# SARIF 2.1.0 output — the vendor-neutral interchange format
+# ---------------------------------------------------------------------------
+# GitHub Code Scanning is the best-known consumer, but SARIF is an OASIS
+# standard also read by GitLab, Azure DevOps, and generic tooling. remedify
+# emits it so the decision can travel to whichever platform a team already
+# uses, instead of tying the plan to one vendor's comment/summary surface.
+
+SARIF_LEVELS = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning",
+                "LOW": "note", "UNKNOWN": "note"}
+
+
+def _sarif_result(rule_id, level, message, target, properties,
+                  suppressions=None):
+    result = {
+        "ruleId": rule_id,
+        "level": level,
+        "message": {"text": message},
+        "locations": [{
+            "physicalLocation": {
+                "artifactLocation": {"uri": target or "scan-target"},
+                "region": {"startLine": 1},
+            },
+        }],
+        "properties": properties,
+    }
+    if suppressions:
+        result["suppressions"] = suppressions
+    return result
+
+
+def render_sarif(plans):
+    """Render one or more plans as a SARIF 2.1.0 log (JSON string).
+
+    One result per (step, CVE); rules are per-CVE (falling back to the
+    package when a finding carries no CVE id). No-fix, unclassified, and
+    suppressed findings are kept as results — suppressed ones carry a
+    SARIF `suppressions` entry with the triage reason — so nothing is
+    silently dropped on the way into another platform.
+    """
+    if isinstance(plans, dict):
+        plans = [plans]
+    rules = {}
+    results = []
+
+    def rule_for(rule_id, severity):
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": rule_id.replace("-", ""),
+                "shortDescription": {
+                    "text": f"Vulnerability {rule_id} with a remediation decision"},
+                "fullDescription": {
+                    "text": "remedify decided the fix for this finding; "
+                            "see the result properties for the command, "
+                            "versions, and restart guidance."},
+                "defaultConfiguration": {
+                    "level": SARIF_LEVELS.get(severity, "note")},
+                "properties": {"tags": ["security", "remediation"]},
+            }
+        return rule_id
+
+    for plan in plans:
+        target = _s(plan.get("target")) or "scan-target"
+        base_props = {"target": target, "os": plan.get("os"),
+                      "context": plan.get("context")}
+        for step in plan.get("steps", []):
+            pkgs = ", ".join(step["packages"])
+            for cve in (step["cves"] or [pkgs]):
+                results.append(_sarif_result(
+                    rule_for(cve, step["severity"]),
+                    SARIF_LEVELS.get(step["severity"], "note"),
+                    f"{pkgs} {step['installed']} -> {step['fix_version']} "
+                    f"fixes {cve} ({step['severity']}).",
+                    target,
+                    dict(base_props, kind="fix-step",
+                         packages=step["packages"],
+                         installed=step["installed"],
+                         fixVersion=step["fix_version"],
+                         severity=step["severity"],
+                         command=step.get("command"),
+                         rebootOrRestart=step.get("hints") or [],
+                         backport=step.get("backport"),
+                         kev=step.get("kev", False),
+                         exploitable=step.get("exploitable", False),
+                         inUse=step.get("in_use", False))))
+        for step in plan.get("app_steps", []):
+            for cve in (step["cves"] or [step["package"]]):
+                results.append(_sarif_result(
+                    rule_for(cve, step["severity"]),
+                    SARIF_LEVELS.get(step["severity"], "note"),
+                    f"{step['package']} ({step['ecosystem']}) "
+                    f"{step['installed']} -> {step['fix_version']} fixes "
+                    f"{cve} ({step['severity']}); rebuild required.",
+                    target,
+                    dict(base_props, kind="app-step",
+                         package=step["package"],
+                         ecosystem=step["ecosystem"],
+                         installed=step["installed"],
+                         fixVersion=step["fix_version"],
+                         severity=step["severity"],
+                         action=step.get("action"),
+                         locations=step.get("locations") or [])))
+        for item in plan.get("unfixed", []):
+            for cve in (item["cves"] or [item["package"]]):
+                results.append(_sarif_result(
+                    rule_for(cve, item["severity"]),
+                    SARIF_LEVELS.get(item["severity"], "note"),
+                    f"{item['package']} {item['installed']}: {cve} "
+                    f"({item['severity']}) has no fixed version — "
+                    f"{item.get('status_label') or item.get('status')}.",
+                    target,
+                    dict(base_props, kind="no-fix",
+                         package=item["package"],
+                         installed=item["installed"],
+                         severity=item["severity"],
+                         noFixReason=item.get("status_label")
+                         or item.get("status"),
+                         status=item.get("status"))))
+        for item in plan.get("unclassified", []):
+            for cve in (item["cves"] or [item["package"]]):
+                results.append(_sarif_result(
+                    rule_for(cve, item["severity"]),
+                    SARIF_LEVELS.get(item["severity"], "note"),
+                    f"{item['package']} ({item['ecosystem']}) "
+                    f"{item['installed']}: {cve} ({item['severity']}) — "
+                    f"unknown ecosystem, no command decided.",
+                    target,
+                    dict(base_props, kind="unclassified",
+                         package=item["package"],
+                         ecosystem=item["ecosystem"],
+                         installed=item["installed"],
+                         fixVersion=item.get("fix_version"),
+                         severity=item["severity"])))
+        for item in plan.get("suppressed", []) or []:
+            cve = item.get("cve") or item.get("package") or "suppressed"
+            results.append(_sarif_result(
+                rule_for(cve, item.get("severity", "UNKNOWN")),
+                SARIF_LEVELS.get(item.get("severity", "UNKNOWN"), "note"),
+                f"{item.get('package')}: {cve} suppressed — "
+                f"{item.get('reason')} [{item.get('source')}].",
+                target,
+                dict(base_props, kind="suppressed",
+                     package=item.get("package"),
+                     ecosystem=item.get("ecosystem"),
+                     severity=item.get("severity", "UNKNOWN"),
+                     suppressionReason=item.get("reason"),
+                     suppressionSource=item.get("source")),
+                suppressions=[{
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": _s(item.get("reason")),
+                }]))
+
+    log = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "remedify",
+                "version": __version__,
+                "informationUri": "https://github.com/higakikeita/remedify",
+                "rules": [rules[k] for k in sorted(rules)],
+            }},
+            "results": results,
+        }],
+    }
+    return json.dumps(log, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
 # verify — closed loop: did the fix actually land?
 # ---------------------------------------------------------------------------
 # Diffs a before/after scan pair. Version comparison reuses the plan's
@@ -2686,7 +2856,7 @@ def main():
     ap.add_argument("scan", nargs="?", default=None,
                     help="Path to Trivy JSON, Sysdig scan-result JSON, or Sysdig CSV "
                          "export ('-' for stdin). Omit when using --from-sysdig.")
-    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible", "pr-comment"],
+    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible", "pr-comment", "sarif"],
                     default="markdown")
     ap.add_argument("--min-severity", default="UNKNOWN",
                     choices=["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"])
@@ -2823,6 +2993,8 @@ def main():
                              if not l.startswith("#!") and l != "set -euo pipefail")
             parts.append(f"# {'=' * 60}\n{body}")
         print("\n\n".join(parts))
+    elif args.format == "sarif":
+        print(render_sarif(plans))
     elif args.format == "pr-comment":
         print("\n\n---\n\n".join(render_pr_comment(plan) for plan in plans))
     elif args.format == "ansible":

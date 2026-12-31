@@ -1,0 +1,17 @@
+- id: remedify
+  name: remedify (remediation plan / CI gate)
+  description: >-
+    Turn a committed vulnerability scan file (Trivy/Grype/OSV-Scanner/Sysdig)
+    into a deterministic remediation plan; with --fail-on it gates the commit
+    on severity. remedify decides the fix; it never applies it.
+  entry: remedify
+  language: python
+  types: [json]
+  # The hook receives matched filenames as arguments; point it at your scan
+  # file in .pre-commit-config.yaml, e.g.:
+  #   - repo: https://github.com/higakikeita/remedify
+  #     rev: v0.13.0
+  #     hooks:
+  #       - id: remedify
+  #         files: ^trivy\.json$
+  #         args: [--fail-on, CRITICAL]

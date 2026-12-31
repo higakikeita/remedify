@@ -1,0 +1,44 @@
+# remedify on GitLab CI — vendor-neutral template
+#
+# Copy the `remedify` job into your .gitlab-ci.yml (or `include:` this file
+# from the remedify repo). It scans with Trivy, turns the findings into a
+# remediation decision with remedify, and publishes:
+#   - remedify.sarif  (SARIF 2.1.0 — readable by GitLab, Azure DevOps,
+#                      GitHub Code Scanning, and generic tooling)
+#   - remedify.md     (the human-readable plan)
+# as job artifacts. No vendor-specific comment API is required; add an MR
+# note step yourself if you want one.
+#
+# remedify decides the fix; it never applies it.
+
+stages:
+  - security
+
+variables:
+  REMEDIFY_VERSION: "v0.13.0"   # pin a release tag
+  IMAGE: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+
+remedify:
+  stage: security
+  image: python:3.12-slim
+  before_script:
+    # Trivy (static binary) + remedify (zero-dependency, single file)
+    - apt-get update -qq && apt-get install -y -qq curl git > /dev/null
+    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    - git clone --depth 1 --branch "$REMEDIFY_VERSION" https://github.com/higakikeita/remedify.git /opt/remedify
+  script:
+    - trivy image --format json --output trivy.json "$IMAGE"
+    - python3 /opt/remedify/remedify.py trivy.json --format sarif > remedify.sarif
+    - python3 /opt/remedify/remedify.py trivy.json > remedify.md
+    # Optional gate: fail the job on CRITICAL+ (plan is already in artifacts)
+    # - python3 /opt/remedify/remedify.py trivy.json --fail-on CRITICAL > /dev/null
+  artifacts:
+    when: always
+    paths:
+      - remedify.sarif
+      - remedify.md
+      - trivy.json
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
