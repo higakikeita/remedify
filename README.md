@@ -259,6 +259,20 @@ half-applied plan should not silently continue past an error. Fix or remove
 the failing step, then re-run the script; steps that already succeeded are
 safe to run again, because the pinned installs become no-ops.
 
+Before applying anything, the script also runs a **fix-reachability
+preflight**: every pinned fix version is checked against the configured
+repositories (`apt-cache madison`, `dnf list --available`, `apk policy`,
+`zypper search`), all unreachable pins are listed, and the script aborts
+without changing the system if any check fails — repositories move on and
+drop superseded versions, and a half-applied plan is worse than none.
+Ansible output gets the same checks as tasks before the fix tasks. Pass
+`--no-preflight` to skip the check (e.g. fixes staged in a local repo).
+
+When a fix crosses a **major version boundary** (or a pre-1.0 minor
+boundary, which semver treats as breaking), every output format flags it
+with a warning to review the upstream changelog and test first — closing
+the CVE should not silently break the workload.
+
 **3. Machine-readable JSON** (`--format json`) — feed it to your ticketing system, chatbot, or AI agent.
 
 **4. An Ansible playbook** (`--format ansible`) — the same plan as tasks you can review, commit, and run through your existing automation.
@@ -301,6 +315,7 @@ output, every time.
 | `--input` | `auto` `trivy` `grype` `osv` `sysdig-csv` `sysdig-json` | `auto` | Input format |
 | `--context` | `auto` `host` `image` | `auto` | Patch in place (host) vs. rebuild advice (image) |
 | `--baseline BEFORE` | file | | Verify mode: diff BEFORE vs. the after-scan and prove fixes landed |
+| `--no-preflight` | | off | Skip the fix-reachability preflight in generated shell/Ansible (pinned versions verified reachable before applying) |
 | `--check-eol` | | off | Use live endoflife.date data (network, cached ~24h) instead of the built-in table |
 | `--os` | e.g. `ubuntu:22.04` | from input | OS override for inputs lacking OS metadata |
 | `--from-sysdig` | | | Fetch runtime results from Sysdig VM API |
