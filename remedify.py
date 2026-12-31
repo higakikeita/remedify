@@ -709,16 +709,19 @@ def _empty_parsed(target="unknown", family="", os_name=""):
             "vulns": [], "fixed_versions": set(), "installed": None,
             "max_severity": "UNKNOWN", "references": [],
             "in_use": False, "exploitable": False, "kev": False,
+            "severity_raw": set(),
         }),
         "unfixed": defaultdict(lambda: {
             "vulns": [], "installed": None, "max_severity": "UNKNOWN",
             "ecosystem": None,
             "in_use": False, "exploitable": False, "kev": False,
+            "severity_raw": set(),
         }),
         "app": defaultdict(lambda: {
             "vulns": [], "fixed_versions": set(), "installed": None,
             "max_severity": "UNKNOWN", "locations": set(),
             "in_use": False, "exploitable": False, "kev": False,
+            "severity_raw": set(),
         }),
         # Findings whose ecosystem/package-type we recognise as "not OS" but
         # cannot map to a package manager. We can't generate a command, but we
@@ -727,6 +730,7 @@ def _empty_parsed(target="unknown", family="", os_name=""):
             "vulns": [], "fixed_versions": set(), "installed": None,
             "max_severity": "UNKNOWN", "ecosystem": None, "locations": set(),
             "in_use": False, "exploitable": False, "kev": False,
+            "severity_raw": set(),
         }),
         "rejected": [],
     }
@@ -735,7 +739,7 @@ def _empty_parsed(target="unknown", family="", os_name=""):
 def _add_finding(parsed, pkg, installed, fixed, severity, vuln_id,
                  status="", title="", references=None, ecosystem=None,
                  location=None, in_use=False, exploitable=False, kev=False,
-                 unknown_ecosystem=None):
+                 unknown_ecosystem=None, severity_raw=None):
     """Route one vulnerability record into findings / app / unfixed.
 
     `unknown_ecosystem` is the raw type/ecosystem label of a finding we could
@@ -747,8 +751,14 @@ def _add_finding(parsed, pkg, installed, fixed, severity, vuln_id,
     sev = severity if severity in SEVERITY_ORDER else \
         {"NEGLIGIBLE": "LOW"}.get(severity, "UNKNOWN")
     vuln = {"id": vuln_id, "severity": sev, "title": title, "status": status}
+    if severity_raw is not None:
+        # Original (uninterpreted) severity from the scanner, kept so an
+        # UNKNOWN derived from it stays auditable instead of silent (#20).
+        vuln["severity_raw"] = severity_raw
 
     def _merge_flags(bucket):
+        if severity_raw is not None:
+            bucket.setdefault("severity_raw", set()).add(severity_raw)
         bucket["in_use"] = bucket["in_use"] or in_use
         bucket["exploitable"] = bucket["exploitable"] or exploitable
         bucket["kev"] = bucket["kev"] or kev
@@ -1079,20 +1089,44 @@ def parse_osv(data: dict, os_override: str = None):
 # NOTE: field names validated against sysdig-cli-scanner output; treat as beta
 # until confirmed against your tenant's API version.
 
-SYSDIG_NUMERIC_SEVERITY = {
-    0: "CRITICAL", 1: "HIGH", 2: "MEDIUM", 3: "LOW", 4: "LOW",  # 4 = negligible
-    5: "UNKNOWN", 6: "UNKNOWN", 7: "UNKNOWN",
-}
-
-
 def _sysdig_severity(sev):
+    """Normalize a Sysdig severity to CRITICAL..UNKNOWN.
+
+    String severities ("Critical", {"value": "High"}) are trusted as-is.
+    A *numeric-only* severity is NOT mapped: the numeric scale has never
+    been verified against a real tenant response, and guessing it could
+    silently drop a true Critical under --min-severity/--fail-on (#20).
+    Numeric values therefore become UNKNOWN, with the original number
+    preserved via _sysdig_severity_raw so the finding stays visible and
+    auditable until the scale is verified against real data.
+    """
     if isinstance(sev, dict):
+        # Prefer a string label if the object carries one.
+        for key in ("value", "label", "name", "severity"):
+            if isinstance(sev.get(key), str) and sev[key].strip():
+                return sev[key].strip().upper()
         sev = sev.get("value", "UNKNOWN")
-    if isinstance(sev, bool):
+    if isinstance(sev, bool) or isinstance(sev, (int, float)):
         return "UNKNOWN"
-    if isinstance(sev, (int, float)):
-        return SYSDIG_NUMERIC_SEVERITY.get(int(sev), "UNKNOWN")
     return (_s(sev) or "UNKNOWN").upper() or "UNKNOWN"
+
+
+def _sysdig_severity_raw(sev):
+    """The original numeric severity, if that is all Sysdig gave us.
+
+    Returns None when a string severity was available (nothing was lost
+    in normalization) or when there was no severity at all.
+    """
+    if isinstance(sev, dict):
+        for key in ("value", "label", "name", "severity"):
+            if isinstance(sev.get(key), str) and sev[key].strip():
+                return None
+        sev = sev.get("value")
+    if isinstance(sev, bool):
+        return None
+    if isinstance(sev, (int, float)):
+        return int(sev) if float(sev).is_integer() else sev
+    return None
 
 
 def parse_sysdig_json(data: dict, os_override: str = None):
@@ -1147,6 +1181,7 @@ def parse_sysdig_json(data: dict, os_override: str = None):
             _add_finding(parsed, pkg=_s(pkg.get("name")),
                          installed=_s(pkg.get("version")) or None, fixed=fixed,
                          severity=_sysdig_severity(v.get("severity")),
+                         severity_raw=_sysdig_severity_raw(v.get("severity")),
                          vuln_id=_s(v.get("name")) or _s(v.get("vulnName")) or _s(v.get("cve")),
                          ecosystem=ecosystem,
                          unknown_ecosystem=unknown_eco,
@@ -1534,7 +1569,11 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
     # Per-package items (kept for JSON consumers / tests)
     items = []
     for pkg, f in sorted(parsed["findings"].items()):
-        if SEVERITY_ORDER.get(f["max_severity"], 0) < threshold:
+        # UNKNOWN is never filtered out by --min-severity: we don't know it
+        # is below the threshold, and silently dropping it is exactly the
+        # failure #20 guards against (same principle as unfixed below).
+        if f["max_severity"] != "UNKNOWN" and \
+                SEVERITY_ORDER.get(f["max_severity"], 0) < threshold:
             continue
         target_version = highest_version(f["fixed_versions"], scheme=os_scheme)
         items.append({
@@ -1548,6 +1587,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "advisories": classify_references(f["references"]),
             "hints": post_update_hints(pkg),
             "in_use": f["in_use"], "exploitable": f["exploitable"], "kev": f["kev"],
+            "severity_raw": sorted(f.get("severity_raw", ())),
         })
     items.sort(key=lambda i: -SEVERITY_ORDER.get(i["severity"], 0))
 
@@ -1583,6 +1623,8 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "in_use": any(m["in_use"] for m in members),
             "exploitable": any(m["exploitable"] for m in members),
             "kev": any(m["kev"] for m in members),
+            "severity_raw": sorted({r for m in members
+                                    for r in m.get("severity_raw", ())}),
         })
     steps.sort(key=lambda s: (-SEVERITY_ORDER.get(s["severity"], 0),
                               -(s["kev"] * 4 + s["exploitable"] * 2 + s["in_use"])))
@@ -1590,7 +1632,8 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
     # Application dependencies (lang-pkgs): fix = upgrade + rebuild
     app_steps = []
     for (ecosystem, pkg), a in sorted(parsed.get("app", {}).items()):
-        if SEVERITY_ORDER.get(a["max_severity"], 0) < threshold:
+        if a["max_severity"] != "UNKNOWN" and \
+                SEVERITY_ORDER.get(a["max_severity"], 0) < threshold:
             continue
         fix_version = highest_version(a["fixed_versions"])
         app_steps.append({
@@ -1603,6 +1646,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "locations": sorted(a["locations"]),
             "action": app_fix_action(ecosystem, pkg, fix_version),
             "in_use": a["in_use"], "exploitable": a["exploitable"], "kev": a["kev"],
+            "severity_raw": sorted(a.get("severity_raw", ())),
         })
     app_steps.sort(key=lambda s: (-SEVERITY_ORDER.get(s["severity"], 0),
                                   -(s["kev"] * 4 + s["exploitable"] * 2 + s["in_use"])))
@@ -1620,6 +1664,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "status": status,
             "status_label": UNFIXED_STATUS_LABELS.get(status, f"Status: {status}"),
             "in_use": u["in_use"], "exploitable": u["exploitable"], "kev": u["kev"],
+            "severity_raw": sorted(u.get("severity_raw", ())),
         })
     unfixed.sort(key=lambda i: -SEVERITY_ORDER.get(i["severity"], 0))
 
@@ -1637,6 +1682,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "cves": sorted({v["id"] for v in u["vulns"] if v["id"]}),
             "locations": sorted(u["locations"]),
             "in_use": u["in_use"], "exploitable": u["exploitable"], "kev": u["kev"],
+            "severity_raw": sorted(u.get("severity_raw", ())),
         })
     unclassified.sort(key=lambda i: -SEVERITY_ORDER.get(i["severity"], 0))
 
@@ -1744,6 +1790,16 @@ def _priority_badges(x):
     return badges
 
 
+def _severity_label(x):
+    """Severity for display; UNKNOWN derived from an unverified numeric
+    Sysdig severity keeps the original number visible (#20)."""
+    raw = x.get("severity_raw") or []
+    if x.get("severity") == "UNKNOWN" and raw:
+        nums = ", ".join(str(r) for r in raw)
+        return f"UNKNOWN (numeric severity {nums}, unverified mapping)"
+    return x.get("severity", "UNKNOWN")
+
+
 def _step_title(step):
     pkgs = step["packages"]
     if len(pkgs) == 1:
@@ -1795,7 +1851,7 @@ def render_markdown(plan):
         lines.append("")
 
     for step in plan["steps"]:
-        lines.append(f"## {_step_title(step)}  `{step['severity']}`")
+        lines.append(f"## {_step_title(step)}  `{_severity_label(step)}`")
         lines.append("")
         if len(step["packages"]) > 1:
             lines.append(f"- Packages: {', '.join(f'`{p}`' for p in step['packages'])} "
@@ -1830,7 +1886,7 @@ def render_markdown(plan):
                      "Update the dependency, rebuild, and redeploy.")
         lines.append("")
         for step in plan["app_steps"]:
-            lines.append(f"### {step['package']}  `{step['severity']}` ({step['ecosystem']})")
+            lines.append(f"### {step['package']}  `{_severity_label(step)}` ({step['ecosystem']})")
             lines.append("")
             lines.append(f"- Installed: `{step['installed']}` -> Fix: `{step['fix_version']}`")
             lines.append(f"- CVEs: {', '.join(step['cves'])}")
@@ -1849,7 +1905,7 @@ def render_markdown(plan):
                      "accept the risk with justification, or track the vendor advisory.")
         lines.append("")
         for u in plan["unfixed"]:
-            line = (f"- **{u['package']}** `{u['severity']}` "
+            line = (f"- **{u['package']}** `{_severity_label(u)}` "
                     f"({', '.join(u['cves'])}) — {u['status_label']}")
             badges = _priority_badges(u)
             if badges:
@@ -1866,7 +1922,7 @@ def render_markdown(plan):
                      "(upgrade the dependency in its native tooling).")
         lines.append("")
         for u in plan["unclassified"]:
-            line = (f"- **{u['package']}** `{u['severity']}` ({u['ecosystem']}) "
+            line = (f"- **{u['package']}** `{_severity_label(u)}` ({u['ecosystem']}) "
                     f"({', '.join(u['cves'])})")
             if u["fix_version"]:
                 line += f" — fix: `{u['fix_version']}`"
@@ -2637,11 +2693,20 @@ def main():
     if args.fail_on:
         threshold = SEVERITY_ORDER[args.fail_on]
         worst = 0
+        unknown = 0
         for plan in plans:
             for coll in (plan["steps"], plan["app_steps"], plan["unfixed"],
                          plan["unclassified"]):
                 for item in coll:
                     worst = max(worst, SEVERITY_ORDER.get(item["severity"], 0))
+                    if item["severity"] == "UNKNOWN":
+                        unknown += 1
+        if unknown:
+            # UNKNOWN does not trip the gate (we cannot claim it is at/above
+            # the threshold), but it must never pass silently either (#20).
+            print(f"warning: {unknown} finding(s) have UNKNOWN severity and "
+                  f"were not counted toward --fail-on {args.fail_on}; "
+                  f"review them manually.", file=sys.stderr)
         if worst >= threshold:
             sys.exit(2)
 
