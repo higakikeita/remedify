@@ -415,6 +415,49 @@ def detect_eol(family: str, os_name: str, today=None):
     return _detect_eol_static(family, os_name)
 
 
+# CISA KEV (Known Exploited Vulnerabilities) membership likewise reads a
+# vendored snapshot (kev_data.json, shipped next to this file) so EVERY input
+# format gets the same vendor-neutral priority signal offline — not only the
+# scanners that happen to flag KEV themselves. Refreshed by
+# scripts/update_kev.py via the weekly CI job, same pattern as the EOL
+# snapshot. A missing/corrupt snapshot degrades to "no KEV knowledge" and
+# never raises; a kev flag already present in the input is always respected
+# (the snapshot can only add, never remove).
+
+_VENDORED_KEV = None
+
+
+def _vendored_kev_cves(path=None):
+    global _VENDORED_KEV
+    if path is not None:  # explicit path (tests): load fresh, don't cache
+        try:
+            with open(path, encoding="utf-8") as f:
+                cves = json.load(f).get("cves")
+            return frozenset(_s(c).strip().upper() for c in cves
+                             if _s(c).strip()) \
+                if isinstance(cves, list) else frozenset()
+        except (OSError, ValueError):
+            return frozenset()
+    if _VENDORED_KEV is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "kev_data.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                cves = json.load(f).get("cves")
+            _VENDORED_KEV = frozenset(
+                _s(c).strip().upper() for c in cves if _s(c).strip()) \
+                if isinstance(cves, list) else frozenset()
+        except (OSError, ValueError):
+            _VENDORED_KEV = frozenset()
+    return _VENDORED_KEV
+
+
+def is_kev(vuln_id):
+    """Offline CISA KEV membership check against the vendored snapshot."""
+    vid = _s(vuln_id).strip().upper()
+    return vid.startswith("CVE-") and vid in _vendored_kev_cves()
+
+
 def _http_get_json(url, timeout=10):
     """Small GET helper; factored out so tests can monkeypatch it."""
     import urllib.request
@@ -749,6 +792,10 @@ def _add_finding(parsed, pkg, installed, fixed, severity, vuln_id,
     """
     if not pkg:
         return
+    # Vendor-neutral KEV signal: respect the scanner's own flag, and add
+    # membership from the vendored CISA KEV snapshot for inputs that don't
+    # carry one (Trivy/Grype/OSV/generic). Never removes a flag.
+    kev = kev or is_kev(vuln_id)
     sev = severity if severity in SEVERITY_ORDER else \
         {"NEGLIGIBLE": "LOW"}.get(severity, "UNKNOWN")
     vuln = {"id": vuln_id, "severity": sev, "title": title, "status": status}
