@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.14.0 — vendor-neutral, end to end
+
+remedify no longer assumes a particular scanner or a particular CI.
+Any scanner can feed it, and the decision comes out in standard formats
+wherever changes are reviewed.
+
+- **Generic input schema** (`--input generic`, auto-detected):
+  a documented public format (`docs/generic-input.md`) so any scanner
+  can feed remedify by converting its output.
+- **SARIF output** (`--format sarif`): SARIF 2.1.0 for GitHub Code
+  Scanning, GitLab, Azure DevOps. No-fix and suppressed findings stay,
+  with reasons.
+- **CycloneDX VEX output** (`--format cyclonedx-vex`): suppression and
+  no-fix reasons in a standard format. A decided-but-unapplied fix is
+  `exploitable` with "fix decided, not yet applied" — never `resolved`
+  before verification.
+- **Decision record** in JSON output: deterministic `decision_id`,
+  provenance (including the input SHA-256), decision steps with
+  rationale, `left_alone` with reasons, and approval/execution/verify
+  reference slots (`docs/decision-record.md`).
+- **Offline KEV snapshot** (CISA catalog, 1,882 CVEs): the same KEV
+  priority signal for every input format, no network needed.
+- **Docker image** (Dockerfile, non-root, snapshots bundled) and a
+  **GitLab CI template** (`templates/gitlab-ci.yml`) plus
+  **pre-commit** support.
+- **Fix-reachability preflight** in generated shell/Ansible: every
+  pinned version is verified reachable before anything changes
+  (`--no-preflight` to opt out).
+- **Major-bump warnings** on every output format when a fix crosses a
+  major version.
+- **Manifest diff** (`--format manifest-diff`): language-package fixes
+  as unified diffs against package.json / requirements.txt / go.mod
+  and friends; `--manifest` for diffs against your real files.
+- **Base-image recommendation** for `--context image`: when the OS is
+  EOL or has no fix in the current release, the smallest supported
+  successor cycle is computed from the EOL snapshot.
+- **EOL snapshot covers 13 distros** (added Fedora, Rocky Linux,
+  AlmaLinux, Oracle Linux, openSUSE, SLES, Photon), regenerated from
+  endoflife.date.
+- **Sysdig numeric severity is UNKNOWN-safe**: an unverified numeric
+  scale is never guessed; the raw value is kept and the finding is
+  never filtered out (#20).
+
 ## 0.13.0 — the decision step, in your CI
 
 remedify's role is now stated plainly: in detect -> prioritize -> **decide**
