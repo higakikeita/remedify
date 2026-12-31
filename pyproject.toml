@@ -28,5 +28,5 @@ remedify = "remedify:main"
 
 [tool.setuptools]
 py-modules = ["remedify", "remedify_mcp"]
-# ship the vendored EOL snapshot alongside the module (read offline at runtime)
-data-files = { "." = ["eol_data.json"] }
+# ship the vendored EOL/KEV snapshots alongside the module (read offline)
+data-files = { "." = ["eol_data.json", "kev_data.json"] }

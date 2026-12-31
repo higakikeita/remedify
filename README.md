@@ -165,6 +165,15 @@ remedify is vendor-neutral: the decision travels in standard formats.
 - **pre-commit**: add the `remedify` hook from this repo
   (`.pre-commit-hooks.yaml`) and point it at your scan file, e.g. with
   `args: [--fail-on, CRITICAL]` as a commit-time gate.
+- **Docker**: no Python on the box? Mount the directory holding your scan
+  file and run the image (published to GHCR on release tags; until the first
+  tagged publish, `docker build -t remedify .` from a clone works the same):
+
+  ```bash
+  docker run --rm -v "$PWD:/work" ghcr.io/higakikeita/remedify:latest scan.json
+  docker run --rm -v "$PWD:/work" ghcr.io/higakikeita/remedify:latest \
+      scan.json --format shell > fix.sh
+  ```
 
 ## Why not just use copa?
 
@@ -185,7 +194,7 @@ They are complementary: containers with a registry workflow → copa; **hosts, l
 
 - **Inputs** (auto-detected): Trivy JSON (`trivy image|fs|rootfs --format json`), **Sysdig scan-result JSON** (sysdig-cli-scanner / VM API), **Grype JSON**, **OSV-Scanner JSON**, **Sysdig vulnerability report CSV exports** (header names matched flexibly — pass `--os ubuntu:22.04` if your export lacks an OS column), **generic JSON** (any scanner converted to the [public schema](docs/generic-input.md)), or **live from the Sysdig VM API** (`--from-sysdig --api-url https://us2.app.sysdig.com` with `SYSDIG_API_TOKEN`; validated against a live tenant)
 - **Sysdig numeric severity**: if a Sysdig finding carries only a *numeric* severity, remedify reports it as `UNKNOWN` and keeps the original number (`severity_raw`) instead of guessing the scale — the numeric mapping has not been verified against a real tenant, and a wrong guess could silently drop a true Critical. UNKNOWN findings are never filtered out by `--min-severity`, and `--fail-on` warns about them instead of passing silently.
-- **Priority signals**: findings carry Sysdig runtime context — 🚨 CISA KEV (known exploited), public exploit available, and **package in use at runtime** — and steps are sorted by severity + these signals, so you fix what attackers can actually reach first
+- **Priority signals**: steps are sorted by severity + 🚨 CISA KEV (known exploited), public exploit available, and **package in use at runtime**, so you fix what attackers can actually reach first. KEV membership comes from a vendored offline snapshot of the CISA catalog (`kev_data.json`, refreshed weekly by CI), so **every** input format — Trivy, Grype, OSV-Scanner, generic — gets the same signal, not only scanners that flag KEV themselves; a scanner's own KEV flag is always respected
 - **Application dependencies (lang-pkgs)**: Java/npm/pip/Go/Ruby/PHP/Rust/.NET findings get ecosystem-specific fix instructions (update pom.xml / `npm install pkg@ver` / etc. + rebuild) — the class of finding neither OS package managers nor copa can fix
 - **Distro-aware commands**: apt (Ubuntu/Debian), dnf/yum (RHEL/Rocky/Alma/Amazon/Fedora), apk (Alpine), zypper (SUSE)
 - **Consolidated steps**: binary packages from one source package (e.g. e2fsprogs + libcom-err2 + libext2fs2 + libss2) become **one** command, not four
@@ -364,6 +373,7 @@ Each stage is pluggable: new scanners are parsers, new distros are generators, n
 
 - [Decision record](docs/decision-record.md) — the `decision_record` in `--format json`: decision_id, provenance, left-alone reasons, approval/execution/verify slots
 - [Generic input schema](docs/generic-input.md) — feed remedify from any scanner by converting to documented JSON
+- [Offline priority signals](docs/kev-epss.md) — vendored CISA KEV snapshot (all inputs, air-gap safe) and the EPSS design memo
 - [Adding a scanner parser](docs/adding-a-scanner.md) — the normalized finding shape a new parser must produce
 - [Windows remediation research notes](docs/windows-research.md) — how Windows patching maps onto remedify's concepts
 
