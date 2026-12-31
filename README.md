@@ -151,6 +151,21 @@ Inputs: `scan-file` (required; Trivy/Grype/OSV-Scanner/Sysdig, auto-detected),
 (default `${{ github.token }}`). The plan is also available outside Actions
 via `python3 remedify.py scan.json --format pr-comment`.
 
+## Not on GitHub? SARIF, GitLab CI, pre-commit
+
+remedify is vendor-neutral: the decision travels in standard formats.
+
+- **SARIF 2.1.0**: `python3 remedify.py scan.json --format sarif > remedify.sarif`
+  — read by GitHub Code Scanning, GitLab, Azure DevOps, and generic tooling.
+  Fix commands, from/to versions, restart guidance, and no-fix/suppressed
+  reasons ride along in result properties; suppressed findings carry a SARIF
+  `suppressions` entry instead of disappearing.
+- **GitLab CI**: copy the job from [`templates/gitlab-ci.yml`](templates/gitlab-ci.yml)
+  (Trivy scan → remedify → SARIF + Markdown artifacts).
+- **pre-commit**: add the `remedify` hook from this repo
+  (`.pre-commit-hooks.yaml`) and point it at your scan file, e.g. with
+  `args: [--fail-on, CRITICAL]` as a commit-time gate.
+
 ## Why not just use copa?
 
 [Copacetic](https://project-copacetic.github.io/copacetic/website/) is excellent — for **container images**. It patches an image directly by adding a patch layer, no rebuild needed. remedify covers what copa doesn't:
@@ -262,7 +277,7 @@ output, every time.
 
 | Option | Values | Default | Purpose |
 |---|---|---|---|
-| `--format` | `markdown` `shell` `json` `ansible` `pr-comment` | `markdown` | Output format |
+| `--format` | `markdown` `shell` `json` `ansible` `pr-comment` `sarif` | `markdown` | Output format |
 | `--min-severity` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | show all | Filter remediation steps (unfixed findings are **never** hidden) |
 | `--fail-on` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | | CI gate: exit with code 2 if any finding at or above this severity exists |
 | `--vex FILE` | OpenVEX file | | Suppress findings marked `not_affected`/`fixed`; repeatable, suppressed findings are listed with their reason |
