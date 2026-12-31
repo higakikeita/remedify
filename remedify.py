@@ -2656,6 +2656,224 @@ def render_sarif(plans):
 
 
 # ---------------------------------------------------------------------------
+# CycloneDX VEX output — the decision as exploitability statements
+# ---------------------------------------------------------------------------
+# SARIF speaks to code-scanning platforms; CycloneDX VEX speaks to the SBOM
+# world (Dependency-Track, Trivy, GUAC, ...). remedify emits the same plan
+# as VEX analysis statements so downstream consumers can act on it without
+# re-deriving the triage.
+#
+# State mapping follows the CycloneDX definitions literally, because VEX
+# consumers suppress findings on some states:
+#   * fix decided, not yet applied -> "exploitable" + response ["update"].
+#     "resolved" means the vulnerability *has been remediated*; emitting it
+#     before the fix lands (and verify confirms) would tell consumers to
+#     ignore a still-present vulnerability. "in_triage" would understate:
+#     the investigation is done and the decision is in `recommendation`.
+#   * no fixed version / unknown ecosystem -> "in_triage" (kept open, with
+#     the reason in `detail`); nothing is silently dropped.
+#   * suppressed by operator VEX/ignore-list -> "not_affected" (or
+#     "resolved" when the operator's own VEX asserted `fixed`), with the
+#     full triage reason in `detail` so the assertion stays auditable.
+#
+# The document is deterministic: no wall-clock timestamp, and the
+# serialNumber is derived from the content hash, so identical plans produce
+# byte-identical VEX (diffable in review, stable in CI artifacts).
+
+CYCLONEDX_SEVERITIES = {"CRITICAL": "critical", "HIGH": "high",
+                        "MEDIUM": "medium", "LOW": "low",
+                        "UNKNOWN": "unknown"}
+
+# OpenVEX justification names -> CycloneDX analysis.justification enum.
+_VEX_JUSTIFICATIONS = {
+    "component_not_present": "code_not_present",
+    "vulnerable_code_not_present": "code_not_present",
+    "vulnerable_code_not_in_execute_path": "code_not_reachable",
+    "vulnerable_code_cannot_be_controlled_by_adversary":
+        "protected_by_mitigating_control",
+    "inline_mitigations_already_exist": "protected_by_mitigating_control",
+}
+_CYCLONEDX_JUSTIFICATIONS = {
+    "code_not_present", "code_not_reachable", "requires_configuration",
+    "requires_dependency", "requires_environment", "protected_by_compiler",
+    "protected_at_runtime", "protected_at_perimeter",
+    "protected_by_mitigating_control",
+}
+
+
+def _vex_justification(reason):
+    """Extract a CycloneDX justification enum from a suppression reason
+    like 'VEX not_affected: vulnerable_code_not_in_execute_path', or None."""
+    text = _s(reason).lower()
+    for name in sorted(_CYCLONEDX_JUSTIFICATIONS):
+        if name in text:
+            return name
+    for name, mapped in sorted(_VEX_JUSTIFICATIONS.items()):
+        if name in text:
+            return mapped
+    return None
+
+
+def render_cyclonedx_vex(plans):
+    """Render one or more plans as a CycloneDX 1.5 VEX document (JSON).
+
+    One vulnerability entry per (CVE, package); `affects[].ref` points at a
+    component emitted in `components[]`, so every reference resolves inside
+    the document. Fix steps, no-fix, unclassified, and suppressed findings
+    are all present — see the state-mapping note above.
+    """
+    if isinstance(plans, dict):
+        plans = [plans]
+    components = {}
+    vulnerabilities = []
+
+    def component_ref(target, ecosystem, package, installed):
+        ref = (f"component:{ecosystem or 'os'}/{package}"
+               f"@{installed or 'unknown'}")
+        if len(plans) > 1:
+            ref = f"{target}|{ref}"
+        if ref not in components:
+            comp = {"type": "library", "bom-ref": ref, "name": package}
+            if installed:
+                comp["version"] = installed
+            if ecosystem:
+                comp["group"] = ecosystem
+            components[ref] = comp
+        return ref
+
+    def add(target, ecosystem, package, installed, cve, severity, analysis,
+            recommendation=None, advisories=None, props=None):
+        ref = component_ref(target, ecosystem, package, installed)
+        vuln = {"bom-ref": f"vuln:{target}|{cve or package}|{ref}"}
+        if cve:
+            vuln["id"] = cve
+            if cve.upper().startswith("CVE-"):
+                vuln["source"] = {
+                    "name": "NVD",
+                    "url": f"https://nvd.nist.gov/vuln/detail/{cve}",
+                }
+        vuln["ratings"] = [{
+            "severity": CYCLONEDX_SEVERITIES.get(severity, "unknown"),
+            "method": "other",
+        }]
+        if advisories:
+            vuln["advisories"] = [
+                {"title": name, "url": url}
+                for name, url in advisories if url]
+        if recommendation:
+            vuln["recommendation"] = recommendation
+        vuln["analysis"] = analysis
+        vuln["affects"] = [{
+            "ref": ref,
+            "versions": [{"version": installed or "unknown",
+                          "status": "affected"}],
+        }]
+        merged = {"remedify:target": target}
+        merged.update(props or {})
+        vuln["properties"] = [
+            {"name": k,
+             "value": str(v).lower() if isinstance(v, bool) else _s(v)}
+            for k, v in sorted(merged.items()) if v not in (None, "")]
+        vulnerabilities.append(vuln)
+
+    for plan in plans:
+        target = _s(plan.get("target")) or "scan-target"
+        for step in plan.get("steps", []):
+            for package in step["packages"]:
+                for cve in (step["cves"] or [None]):
+                    add(target, None, package, step["installed"], cve,
+                        step["severity"],
+                        {"state": "exploitable", "response": ["update"],
+                         "detail": "Fix decided by remedify, not yet "
+                                   "applied; state becomes resolved only "
+                                   "after the fix lands (see verify mode)."},
+                        recommendation=step.get("command"),
+                        advisories=step.get("advisories"),
+                        props={"remedify:kind": "fix-step",
+                               "remedify:fixVersion": step["fix_version"],
+                               "remedify:kev": step.get("kev", False)})
+        for step in plan.get("app_steps", []):
+            for cve in (step["cves"] or [None]):
+                add(target, step["ecosystem"], step["package"],
+                    step["installed"], cve, step["severity"],
+                    {"state": "exploitable", "response": ["update"],
+                     "detail": "Fix decided by remedify, not yet applied; "
+                               "rebuild required after updating."},
+                    recommendation=step.get("action"),
+                    props={"remedify:kind": "app-step",
+                           "remedify:fixVersion": step["fix_version"],
+                           "remedify:kev": step.get("kev", False)})
+        for item in plan.get("unfixed", []):
+            reason = item.get("status_label") or item.get("status") \
+                or "No fixed version reported"
+            for cve in (item["cves"] or [None]):
+                add(target, None, item["package"], item["installed"], cve,
+                    item["severity"],
+                    {"state": "in_triage", "response": ["can_not_fix"],
+                     "detail": f"No fix available: {reason}."},
+                    recommendation="No fixed version is available yet; "
+                                   "monitor the vendor advisory and "
+                                   "re-scan.",
+                    props={"remedify:kind": "no-fix",
+                           "remedify:kev": item.get("kev", False)})
+        for item in plan.get("unclassified", []):
+            for cve in (item["cves"] or [None]):
+                add(target, item.get("ecosystem"), item["package"],
+                    item["installed"], cve, item["severity"],
+                    {"state": "in_triage",
+                     "detail": "Unknown ecosystem "
+                               f"({item.get('ecosystem')}); no remediation "
+                               "command could be decided."},
+                    props={"remedify:kind": "unclassified",
+                           "remedify:fixVersion": item.get("fix_version")})
+        for item in plan.get("suppressed", []) or []:
+            reason = _s(item.get("reason"))
+            fixed = reason.lower().startswith("vex fixed")
+            analysis = {
+                "state": "resolved" if fixed else "not_affected",
+                "detail": f"Suppressed by operator triage "
+                          f"[{item.get('source')}]: {reason}",
+            }
+            justification = _vex_justification(reason)
+            if justification and not fixed:
+                analysis["justification"] = justification
+            add(target, item.get("ecosystem"), item.get("package"),
+                item.get("installed"), item.get("cve"),
+                item.get("severity", "UNKNOWN"), analysis,
+                props={"remedify:kind": "suppressed",
+                       "remedify:suppressionSource": item.get("source")})
+
+    doc = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "tools": [{"vendor": "remedify", "name": "remedify",
+                       "version": __version__}],
+            "component": {
+                "type": "application",
+                "bom-ref": "remedify-target",
+                "name": _s(plans[0].get("target")) if len(plans) == 1
+                        else f"{len(plans)} targets",
+            },
+        },
+        "components": [components[k] for k in sorted(components)],
+        "vulnerabilities": vulnerabilities,
+    }
+    # Deterministic serialNumber: UUID-shaped digest of the content, so the
+    # same plan always yields the same document (no timestamp either).
+    digest = hashlib.sha256(_canonical_json(doc).encode("utf-8")).hexdigest()
+    doc["serialNumber"] = (
+        f"urn:uuid:{digest[:8]}-{digest[8:12]}-5{digest[13:16]}-"
+        f"a{digest[17:20]}-{digest[20:32]}")
+    # Keep a stable, spec-conventional key order in the output.
+    ordered = {k: doc[k] for k in
+               ("bomFormat", "specVersion", "serialNumber", "version",
+                "metadata", "components", "vulnerabilities")}
+    return json.dumps(ordered, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
 # verify — closed loop: did the fix actually land?
 # ---------------------------------------------------------------------------
 # Diffs a before/after scan pair. Version comparison reuses the plan's
@@ -2994,7 +3212,7 @@ def main():
     ap.add_argument("scan", nargs="?", default=None,
                     help="Path to Trivy JSON, Sysdig scan-result JSON, or Sysdig CSV "
                          "export ('-' for stdin). Omit when using --from-sysdig.")
-    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible", "pr-comment", "sarif"],
+    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible", "pr-comment", "sarif", "cyclonedx-vex"],
                     default="markdown")
     ap.add_argument("--min-severity", default="UNKNOWN",
                     choices=["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"])
@@ -3133,6 +3351,8 @@ def main():
         print("\n\n".join(parts))
     elif args.format == "sarif":
         print(render_sarif(plans))
+    elif args.format == "cyclonedx-vex":
+        print(render_cyclonedx_vex(plans))
     elif args.format == "pr-comment":
         print("\n\n---\n\n".join(render_pr_comment(plan) for plan in plans))
     elif args.format == "ansible":

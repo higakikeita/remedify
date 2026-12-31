@@ -160,6 +160,13 @@ remedify is vendor-neutral: the decision travels in standard formats.
   Fix commands, from/to versions, restart guidance, and no-fix/suppressed
   reasons ride along in result properties; suppressed findings carry a SARIF
   `suppressions` entry instead of disappearing.
+- **CycloneDX VEX**: `python3 remedify.py scan.json --format cyclonedx-vex > remedify.vex.json`
+  — the plan as exploitability statements for SBOM/VEX consumers
+  (Dependency-Track, Trivy, GUAC). Fix steps stay `exploitable` with
+  `response: ["update"]` and the exact command in `recommendation` until
+  the fix actually lands; no-fix findings stay `in_triage` with their
+  reason, and operator-suppressed findings are `not_affected` with the
+  triage reason attached. See [docs/vex-output.md](docs/vex-output.md).
 - **GitLab CI**: copy the job from [`templates/gitlab-ci.yml`](templates/gitlab-ci.yml)
   (Trivy scan → remedify → SARIF + Markdown artifacts).
 - **pre-commit**: add the `remedify` hook from this repo
@@ -286,7 +293,7 @@ output, every time.
 
 | Option | Values | Default | Purpose |
 |---|---|---|---|
-| `--format` | `markdown` `shell` `json` `ansible` `pr-comment` `sarif` | `markdown` | Output format |
+| `--format` | `markdown` `shell` `json` `ansible` `pr-comment` `sarif` `cyclonedx-vex` | `markdown` | Output format |
 | `--min-severity` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | show all | Filter remediation steps (unfixed findings are **never** hidden) |
 | `--fail-on` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | | CI gate: exit with code 2 if any finding at or above this severity exists |
 | `--vex FILE` | OpenVEX file | | Suppress findings marked `not_affected`/`fixed`; repeatable, suppressed findings are listed with their reason |
@@ -373,6 +380,7 @@ Each stage is pluggable: new scanners are parsers, new distros are generators, n
 
 - [Decision record](docs/decision-record.md) — the `decision_record` in `--format json`: decision_id, provenance, left-alone reasons, approval/execution/verify slots
 - [Generic input schema](docs/generic-input.md) — feed remedify from any scanner by converting to documented JSON
+- [CycloneDX VEX output](docs/vex-output.md) — `--format cyclonedx-vex`: state mapping, determinism, and how it relates to SARIF/JSON
 - [Offline priority signals](docs/kev-epss.md) — vendored CISA KEV snapshot (all inputs, air-gap safe) and the EPSS design memo
 - [Adding a scanner parser](docs/adding-a-scanner.md) — the normalized finding shape a new parser must produce
 - [Windows remediation research notes](docs/windows-research.md) — how Windows patching maps onto remedify's concepts
