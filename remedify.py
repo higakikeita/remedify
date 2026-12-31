@@ -698,6 +698,112 @@ def highest_version(versions, scheme="dpkg"):
 
 
 # ---------------------------------------------------------------------------
+# Major-bump warning (#17)
+# ---------------------------------------------------------------------------
+# A fix that crosses a major version boundary can break the workload even
+# when it closes the CVE. remedify decides the fix; it must also say when
+# that fix is not a drop-in patch. The check is deliberately conservative
+# (false positives erode trust in every other warning):
+#   * epoch and distro revision/suffixes are packaging, not upstream
+#     majors -- stripped before comparing (same split as compare_versions);
+#   * both versions must start with a plain numeric major (optional "v"
+#     prefix for Go); anything else ("r2", "a1", dates) is not warned on;
+#   * year-like majors (>= 1000, CalVer) are not semver majors;
+#   * only an increase warns -- a downgrade is a different problem;
+#   * 0.x -> 0.y (y > x) warns too: semver treats pre-1.0 minor bumps as
+#     breaking, which is exactly the risk this warning exists for.
+
+def _major_minor(version):
+    """(major, minor|None) of the upstream part, or None if not plainly
+    numeric. '1:2.3.4-5ubuntu1' -> (2, 3); 'v1.2.3' -> (1, 2)."""
+    _, rest = _split_epoch(_s(version).strip())
+    upstream, _ = _split_revision(rest)
+    upstream = upstream.lstrip("vV")
+    # drop distro/build suffixes: 1.2.3+dfsg, 1.2.3~rc1, 1.2.3.el9 handled
+    # by the numeric-prefix match below; a trailing letter (1.1.1k) too.
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.\d+)*[a-zA-Z]?(?:[+~_].*)?$",
+                 upstream)
+    if not m:
+        return None
+    major = int(m.group(1))
+    if major >= 1000:  # CalVer year, not a semver major
+        return None
+    minor = int(m.group(2)) if m.group(2) is not None else None
+    return major, minor
+
+
+def major_bump_warning(installed, fix_version):
+    """Warning string when installed -> fix crosses a major boundary
+    (or a pre-1.0 minor boundary), else None."""
+    if not installed or not fix_version:
+        return None
+    a = _major_minor(installed)
+    b = _major_minor(fix_version)
+    if a is None or b is None:
+        return None
+    if b[0] > a[0]:
+        return (f"Major version bump: {installed} -> {fix_version} crosses "
+                f"a major release boundary — expect breaking changes; "
+                f"review the upstream changelog and test before applying.")
+    if a[0] == 0 and b[0] == 0 and a[1] is not None and b[1] is not None \
+            and b[1] > a[1]:
+        return (f"Pre-1.0 minor bump: {installed} -> {fix_version} — semver "
+                f"treats 0.x minor bumps as breaking; review the upstream "
+                f"changelog and test before applying.")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Fix-reachability preflight (#16)
+# ---------------------------------------------------------------------------
+# A pinned fix version is only a decision if the target's repositories can
+# actually serve it. Repos move on (the pinned version is superseded and
+# dropped), mirrors lag, and EOL releases stop publishing -- so generated
+# scripts verify reachability for every pinned package BEFORE applying
+# anything, and abort listing what is unreachable instead of half-applying
+# the plan and failing mid-way. --no-preflight opts out (e.g. the fix is
+# staged in a local repo the check cannot see).
+
+def preflight_check_command(pkg_manager, package, version):
+    """Shell command that exits 0 iff `package` at exactly `version` is
+    available from the configured repositories. Package/version have
+    already passed is_safe_os_package validation."""
+    if pkg_manager == "apt":
+        # madison lists every version the repos serve; match exactly.
+        return (f"apt-cache madison {package} | "
+                f"awk '{{print $3}}' | grep -xF '{version}' >/dev/null")
+    if pkg_manager in ("dnf", "yum"):
+        return (f"{pkg_manager} list --available '{package}-{version}' "
+                f">/dev/null 2>&1")
+    if pkg_manager == "apk":
+        return (f"apk policy {package} | "
+                f"awk -v v='{version}:' '$1 == v {{f=1}} "
+                f"END {{exit !f}}'")
+    if pkg_manager == "zypper":
+        return (f"zypper --non-interactive search -s --match-exact "
+                f"{package} | awk -F'|' -v v='{version}' "
+                f"'{{gsub(/ /, "", $4); if ($4 == v) f=1}} "
+                f"END {{exit !f}}'")
+    return None
+
+
+def preflight_checks(plan):
+    """[(package, version, check_command)] for every pinned OS fix."""
+    pm = plan.get("pkg_manager")
+    checks = []
+    if not pm:
+        return checks
+    for step in plan.get("steps", []):
+        if not step.get("command"):
+            continue
+        for pkg in step["packages"]:
+            cmd = preflight_check_command(pm, pkg, step["fix_version"])
+            if cmd:
+                checks.append((pkg, step["fix_version"], cmd))
+    return checks
+
+
+# ---------------------------------------------------------------------------
 # Trivy parser
 # ---------------------------------------------------------------------------
 
@@ -1702,7 +1808,8 @@ def apply_suppressions(parsed, sup):
     return parsed
 
 
-def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol):
+def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol,
+               preflight=True):
     pkg_manager = detect_pkg_manager(parsed["family"], parsed["os_name"])
     threshold = SEVERITY_ORDER.get(min_severity.upper(), 0)
     # apk (Alpine/Wolfi/Chainguard) orders pre-release suffixes differently
@@ -1726,6 +1833,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "severity": f["max_severity"],
             "cves": sorted({v["id"] for v in f["vulns"] if v["id"]}),
             "command": fix_command(pkg_manager, pkg, target_version) if pkg_manager else None,
+            "warning": major_bump_warning(f["installed"], target_version),
             "backport": detect_backport(target_version),
             "advisories": classify_references(f["references"]),
             "hints": post_update_hints(pkg),
@@ -1760,6 +1868,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "severity": severity,
             "cves": cves,
             "command": fix_command(pkg_manager, packages, fix_version) if pkg_manager else None,
+            "warning": major_bump_warning(installed, fix_version),
             "backport": detect_backport(fix_version),
             "advisories": advisories[:3],
             "hints": hints,
@@ -1788,6 +1897,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "cves": sorted({v["id"] for v in a["vulns"] if v["id"]}),
             "locations": sorted(a["locations"]),
             "action": app_fix_action(ecosystem, pkg, fix_version),
+            "warning": major_bump_warning(a["installed"], fix_version),
             "in_use": a["in_use"], "exploitable": a["exploitable"], "kev": a["kev"],
             "severity_raw": sorted(a.get("severity_raw", ())),
         })
@@ -1821,6 +1931,8 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
             "package": pkg,
             "installed": u["installed"],
             "fix_version": highest_version(u["fixed_versions"]) or None,
+            "warning": major_bump_warning(
+                u["installed"], highest_version(u["fixed_versions"])),
             "severity": u["max_severity"],
             "cves": sorted({v["id"] for v in u["vulns"] if v["id"]}),
             "locations": sorted(u["locations"]),
@@ -1840,6 +1952,7 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
         "target": parsed["target"],
         "os": f'{parsed["family"]} {parsed["os_name"]}'.strip(),
         "pkg_manager": pkg_manager,
+        "preflight": bool(preflight),
         "preamble": preamble(pkg_manager) if pkg_manager else None,
         "eol_warning": eol_fn(parsed["family"], parsed["os_name"]),
         "third_party": third_party,
@@ -1958,6 +2071,14 @@ def render_markdown(plan):
     lines.append("")
     lines.append(f"- **OS**: {plan['os']}")
     lines.append(f"- **Package manager**: {plan['pkg_manager'] or 'unsupported (see notes)'}")
+    if plan.get("steps"):
+        lines.append("- **Fix reachability preflight**: " + (
+            "enabled — generated shell/Ansible verifies every pinned fix "
+            "version is reachable from the configured repositories before "
+            "applying anything (disable with `--no-preflight`)"
+            if plan.get("preflight", True) else
+            "disabled (`--no-preflight`) — pinned fix versions are NOT "
+            "verified reachable before applying"))
     lines.append(f"- **Remediation steps**: {len(plan['steps'])} "
                  f"(covering {len(plan['items'])} packages)")
     if plan["app_steps"]:
@@ -2006,6 +2127,8 @@ def render_markdown(plan):
         badges = _priority_badges(step)
         if badges:
             lines.append(f"- 🚨 **Priority**: {', '.join(badges)}")
+        if step.get("warning"):
+            lines.append(f"- ⚠️ **{step['warning']}**")
         if step["backport"]:
             lines.append(f"- **Vendor backport ({step['backport']})**: the fixed version is a "
                          f"distro backport — it will not match the upstream version number. "
@@ -2040,6 +2163,8 @@ def render_markdown(plan):
             badges = _priority_badges(step)
             if badges:
                 lines.append(f"- 🚨 **Priority**: {', '.join(badges)}")
+            if step.get("warning"):
+                lines.append(f"- ⚠️ **{step['warning']}**")
             lines.append(f"- Fix: {step['action']}")
             lines.append("")
 
@@ -2161,6 +2286,14 @@ def render_pr_comment(plan):
         summary.append(f"**Highest severity**: `{worst}`")
     lines.append(" · ".join(summary))
     lines.append("")
+    if steps:
+        lines.append("> Fix reachability preflight: " + (
+            "enabled in generated shell/Ansible (pinned versions verified "
+            "reachable before applying; `--no-preflight` to disable)."
+            if plan.get("preflight", True) else
+            "**disabled** (`--no-preflight`) — pinned versions are not "
+            "verified reachable before applying."))
+        lines.append("")
     if plan["eol_warning"]:
         lines.append(f"> ⚠️ **EOL**: {plan['eol_warning']}")
         lines.append("")
@@ -2183,9 +2316,10 @@ def render_pr_comment(plan):
             sev = f"`{step['severity']}`"
             if badges:
                 sev += " 🚨 " + _md_cell(", ".join(badges))
+            bump = " ⚠️ major bump" if step.get("warning") else ""
             lines.append(
                 f"| {pkgs} | `{_md_cell(step['installed'])}` → "
-                f"`{_md_cell(step['fix_version'])}` | {sev} | "
+                f"`{_md_cell(step['fix_version'])}`{bump} | {sev} | "
                 f"{_restart_note(step)} |")
         if len(steps) > PR_COMMENT_MAX_STEPS:
             lines.append("")
@@ -2220,7 +2354,9 @@ def render_pr_comment(plan):
                 f"- `{_md_cell(step['package'])}` ({step['ecosystem']}) "
                 f"`{_md_cell(step['installed'])}` → "
                 f"`{_md_cell(step['fix_version'])}` "
-                f"`{step['severity']}` — {_md_cell(step['action'])}")
+                f"`{step['severity']}`"
+                + (" ⚠️ major bump" if step.get("warning") else "")
+                + f" — {_md_cell(step['action'])}")
         if len(app_steps) > PR_COMMENT_MAX_LISTED:
             lines.append(f"- _…and {len(app_steps) - PR_COMMENT_MAX_LISTED} "
                          f"more_")
@@ -2303,6 +2439,31 @@ def render_shell(plan):
     if plan["preamble"]:
         lines.append(plan["preamble"])
         lines.append("")
+    checks = preflight_checks(plan) if plan.get("preflight", True) else []
+    if checks:
+        lines.append("# Preflight (#16): verify every pinned fix version is")
+        lines.append("# reachable from the configured repositories BEFORE")
+        lines.append("# applying anything. All unreachable pins are listed,")
+        lines.append("# then the script aborts without changing the system.")
+        lines.append("preflight_failures=0")
+        for pkg, version, cmd in checks:
+            lines.append(f"if ! {cmd}; then")
+            lines.append(f'  echo "PREFLIGHT FAILED: {pkg}={version} is not '
+                         f'available from the configured repositories" >&2')
+            lines.append("  preflight_failures=1")
+            lines.append("fi")
+        lines.append('if [ "$preflight_failures" -ne 0 ]; then')
+        lines.append('  echo "Preflight failed: aborting before applying '
+                     'any fix. Re-scan for current fix versions, fix the '
+                     'repository configuration, or re-run remedify with '
+                     '--no-preflight to skip this check." >&2')
+        lines.append("  exit 1")
+        lines.append("fi")
+        lines.append("")
+    elif plan.get("steps") and plan.get("pkg_manager"):
+        lines.append("# Preflight disabled (--no-preflight): pinned fix")
+        lines.append("# versions are NOT verified reachable before applying.")
+        lines.append("")
     needs_reboot = False
     for step in plan["steps"]:
         if not step["command"]:
@@ -2315,6 +2476,8 @@ def render_shell(plan):
         badges = _priority_badges(step)
         if badges:
             lines.append(f"#   PRIORITY: {', '.join(badges)}")
+        if step.get("warning"):
+            lines.append(f"#   WARNING: {step['warning']}")
         if step["backport"]:
             lines.append(f"#   NOTE: {step['backport']} vendor backport — version differs from upstream")
         for hint in step["hints"]:
@@ -2329,6 +2492,8 @@ def render_shell(plan):
             lines.append(f"# {step['package']} ({step['ecosystem']}) "
                          f"{step['installed']} -> {step['fix_version']} "
                          f"[{step['severity']}] {', '.join(step['cves'])}")
+            if step.get("warning"):
+                lines.append(f"#   WARNING: {step['warning']}")
         lines.append("")
     if plan["unfixed"]:
         lines.append("# --- No fix available (informational) ---")
@@ -2403,6 +2568,7 @@ def decision_record(plan):
             "installed": step.get("installed"),
             "fix_version": step.get("fix_version"),
             "command": step.get("command"),
+            "warning": step.get("warning"),
             "cves": step.get("cves", []),
             "side_effects": side_effects(step),
             "rationale": rationale(step),
@@ -2415,6 +2581,7 @@ def decision_record(plan):
             "installed": step.get("installed"),
             "fix_version": step.get("fix_version"),
             "command": step.get("action"),
+            "warning": step.get("warning"),
             "cves": step.get("cves", []),
             "side_effects": {"reboot": False, "service_restart": False,
                              "rebuild_required": True,
@@ -2467,7 +2634,8 @@ def decision_record(plan):
                 "unavailable (plan built without input bytes); "
                 "decision_id falls back to plan content"),
         },
-        "decision": {"steps": steps},
+        "decision": {"steps": steps,
+                     "preflight": bool(plan.get("preflight", True))},
         "left_alone": left_alone,
         "references": {"approval": None, "execution": None, "verify": None},
     }
@@ -2566,6 +2734,7 @@ def render_sarif(plans):
                          fixVersion=step["fix_version"],
                          severity=step["severity"],
                          command=step.get("command"),
+                         warning=step.get("warning"),
                          rebootOrRestart=step.get("hints") or [],
                          backport=step.get("backport"),
                          kev=step.get("kev", False),
@@ -2587,6 +2756,7 @@ def render_sarif(plans):
                          fixVersion=step["fix_version"],
                          severity=step["severity"],
                          action=step.get("action"),
+                         warning=step.get("warning"),
                          locations=step.get("locations") or [])))
         for item in plan.get("unfixed", []):
             for cve in (item["cves"] or [item["package"]]):
@@ -2618,6 +2788,7 @@ def render_sarif(plans):
                          ecosystem=item["ecosystem"],
                          installed=item["installed"],
                          fixVersion=item.get("fix_version"),
+                         warning=item.get("warning"),
                          severity=item["severity"])))
         for item in plan.get("suppressed", []) or []:
             cve = item.get("cve") or item.get("package") or "suppressed"
@@ -2786,11 +2957,14 @@ def render_cyclonedx_vex(plans):
                         {"state": "exploitable", "response": ["update"],
                          "detail": "Fix decided by remedify, not yet "
                                    "applied; state becomes resolved only "
-                                   "after the fix lands (see verify mode)."},
+                                   "after the fix lands (see verify mode)."
+                                   + (f" WARNING: {step['warning']}"
+                                      if step.get("warning") else "")},
                         recommendation=step.get("command"),
                         advisories=step.get("advisories"),
                         props={"remedify:kind": "fix-step",
                                "remedify:fixVersion": step["fix_version"],
+                               "remedify:warning": step.get("warning"),
                                "remedify:kev": step.get("kev", False)})
         for step in plan.get("app_steps", []):
             for cve in (step["cves"] or [None]):
@@ -2798,10 +2972,13 @@ def render_cyclonedx_vex(plans):
                     step["installed"], cve, step["severity"],
                     {"state": "exploitable", "response": ["update"],
                      "detail": "Fix decided by remedify, not yet applied; "
-                               "rebuild required after updating."},
+                               "rebuild required after updating."
+                               + (f" WARNING: {step['warning']}"
+                                  if step.get("warning") else "")},
                     recommendation=step.get("action"),
                     props={"remedify:kind": "app-step",
                            "remedify:fixVersion": step["fix_version"],
+                           "remedify:warning": step.get("warning"),
                            "remedify:kev": step.get("kev", False)})
         for item in plan.get("unfixed", []):
             reason = item.get("status_label") or item.get("status") \
@@ -3159,6 +3336,15 @@ def render_ansible(plan):
     for s in plan["app_steps"]:
         L.append(f"# APP DEPENDENCY (fix in source + rebuild): {s['package']} "
                  f"-> {s['fix_version']} ({s['ecosystem']})")
+        if s.get("warning"):
+            L.append(f"#   WARNING: {s['warning']}")
+    if plan.get("steps") and plan.get("pkg_manager"):
+        L.append("# Preflight (#16): " + (
+            "enabled — each pinned fix version is verified reachable "
+            "before any fix task runs; a failed check stops the play."
+            if plan.get("preflight", True) else
+            "DISABLED (--no-preflight) — pinned versions are not "
+            "verified reachable."))
     L.append(f"- name: {_yaml_str('Remediate ' + plan['target'])}")
     L.append("  hosts: \"{{ target_hosts | default('all') }}\"")
     L.append("  become: true")
@@ -3178,7 +3364,21 @@ def render_ansible(plan):
         L.append("    - name: \"Refresh package cache\"")
         L.append(f"      {mod_name}:")
         L.append("        update_cache: true")
+    elif plan.get("preflight", True) and plan.get("steps") \
+            and plan.get("preamble"):
+        L.append(f"    - name: \"Refresh package metadata (preflight)\"")
+        L.append("      ansible.builtin.command:")
+        L.append(f"        cmd: {_yaml_str(plan['preamble'])}")
+        L.append("      changed_when: false")
+    if plan.get("preflight", True):
+        for pkg, version, cmd in preflight_checks(plan):
+            L.append(f"    - name: {_yaml_str(f'Preflight: {pkg}={version} reachable from configured repositories')}")
+            L.append("      ansible.builtin.command:")
+            L.append(f"        cmd: {_yaml_str(cmd)}")
+            L.append("      changed_when: false")
     for s in plan["steps"]:
+        if s.get("warning"):
+            L.append(f"    # WARNING: {s['warning']}")
         title = (f"Fix {', '.join(s['packages'])} [{s['severity']}] "
                  f"({', '.join(s['cves'][:4])}"
                  f"{' …' if len(s['cves']) > 4 else ''})")
@@ -3262,6 +3462,13 @@ def main():
                     help="Verify mode: diff this before-scan against the after-"
                          "scan given as the positional argument, and report "
                          "whether the fixes landed.")
+    ap.add_argument("--no-preflight", action="store_true",
+                    help="Disable the fix-reachability preflight in "
+                         "generated shell/Ansible output. By default the "
+                         "script verifies every pinned fix version is "
+                         "available from the configured repositories "
+                         "before applying anything, and aborts listing "
+                         "unreachable pins (#16).")
     ap.add_argument("--check-eol", action="store_true",
                     help="Check live EOL data from endoflife.date (network; "
                          "cached ~24h). Default off — the static table is used "
@@ -3319,7 +3526,8 @@ def main():
             apply_suppressions(parsed, suppressor)
 
     eol_fn = detect_eol_live if args.check_eol else detect_eol
-    plans = [build_plan(p, args.min_severity, args.context, eol_fn=eol_fn)
+    plans = [build_plan(p, args.min_severity, args.context, eol_fn=eol_fn,
+                        preflight=not args.no_preflight)
              for p in parsed_list]
 
     fleet = build_fleet_summary(plans) if len(plans) > 1 else None
