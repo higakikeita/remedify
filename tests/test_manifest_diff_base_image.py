@@ -122,7 +122,9 @@ class TestBaseImageRecommendation(unittest.TestCase):
         self.assertIsNone(rec["recommended"])
 
     def test_unknown_os_is_explicit_not_guessed(self):
-        rec = remedify.base_image_recommendation("fedora", "39", today=TODAY)
+        # fedora joined the EOL snapshot in #6 M3; wolfi (rolling, no
+        # endoflife.date product) is the unknown example now
+        rec = remedify.base_image_recommendation("wolfi", "1", today=TODAY)
         self.assertEqual(rec["status"], "unknown")
         self.assertIn("not computed", rec["reason"])
         rec = remedify.base_image_recommendation("ubuntu", "99.04",
