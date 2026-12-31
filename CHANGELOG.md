@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.13.0 — the decision step, in your CI
+
+remedify's role is now stated plainly: in detect -> prioritize -> **decide**
+-> execute -> verify, remedify owns the decision. This release puts that
+decision where changes are reviewed.
+
+- **GitHub Action** (composite, repo root): `uses: higakikeita/remedify@v0.13.0`
+  with a scan file; writes the plan to the Job Summary and upserts one
+  PR comment. `fail-on` gates the job after the plan is posted.
+- **`--format pr-comment`**: the same decision sized for a comment thread —
+  summary, step table, folded fix commands, no-fix/suppressed kept with
+  reasons, verify guidance.
+- **VEX / ignore-list suppression**: OpenVEX and ignore files suppress
+  findings with the reason kept in the output, never silently dropped.
+- **Verify hand-off**: residual findings after `--baseline` verification can
+  be handed to WhyQ for explanation.
+- **Correctness fixes**: format detection no longer crashes on non-dict
+  `result`; Amazon Linux 2023 classified as `dnf`; MCP server routes
+  OSV-Scanner JSON; generated shell scripts document their fail-fast
+  trade-off.
+- **Examples index**: `examples/README.md` maps each sample scan to the
+  command to run and the expected output.
+- CI: Python 3.9 job pinned to ubuntu-24.04.
+
 ## 0.12.0
 
 - **Trivy plugin**: `trivy plugin install github.com/higakikeita/remedify`,
