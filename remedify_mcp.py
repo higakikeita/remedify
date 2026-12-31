@@ -137,6 +137,9 @@ def tool_generate(args):
     elif fmt == "osv":
         parsed = remedify.parse_osv(json.loads(raw),
                                      os_override=args.get("os"))
+    elif fmt == "generic":
+        parsed = remedify.parse_generic(json.loads(raw),
+                                        os_override=args.get("os"))
     elif fmt == "sysdig-json":
         parsed = remedify.parse_sysdig_json(json.loads(raw))
     else:

@@ -183,7 +183,7 @@ They are complementary: containers with a registry workflow → copa; **hosts, l
 
 ## Features
 
-- **Inputs** (auto-detected): Trivy JSON (`trivy image|fs|rootfs --format json`), **Sysdig scan-result JSON** (sysdig-cli-scanner / VM API), **Grype JSON**, **OSV-Scanner JSON**, **Sysdig vulnerability report CSV exports** (header names matched flexibly — pass `--os ubuntu:22.04` if your export lacks an OS column), or **live from the Sysdig VM API** (`--from-sysdig --api-url https://us2.app.sysdig.com` with `SYSDIG_API_TOKEN`; validated against a live tenant)
+- **Inputs** (auto-detected): Trivy JSON (`trivy image|fs|rootfs --format json`), **Sysdig scan-result JSON** (sysdig-cli-scanner / VM API), **Grype JSON**, **OSV-Scanner JSON**, **Sysdig vulnerability report CSV exports** (header names matched flexibly — pass `--os ubuntu:22.04` if your export lacks an OS column), **generic JSON** (any scanner converted to the [public schema](docs/generic-input.md)), or **live from the Sysdig VM API** (`--from-sysdig --api-url https://us2.app.sysdig.com` with `SYSDIG_API_TOKEN`; validated against a live tenant)
 - **Sysdig numeric severity**: if a Sysdig finding carries only a *numeric* severity, remedify reports it as `UNKNOWN` and keeps the original number (`severity_raw`) instead of guessing the scale — the numeric mapping has not been verified against a real tenant, and a wrong guess could silently drop a true Critical. UNKNOWN findings are never filtered out by `--min-severity`, and `--fail-on` warns about them instead of passing silently.
 - **Priority signals**: findings carry Sysdig runtime context — 🚨 CISA KEV (known exploited), public exploit available, and **package in use at runtime** — and steps are sorted by severity + these signals, so you fix what attackers can actually reach first
 - **Application dependencies (lang-pkgs)**: Java/npm/pip/Go/Ruby/PHP/Rust/.NET findings get ecosystem-specific fix instructions (update pom.xml / `npm install pkg@ver` / etc. + rebuild) — the class of finding neither OS package managers nor copa can fix
@@ -363,6 +363,7 @@ Each stage is pluggable: new scanners are parsers, new distros are generators, n
 ## Documentation
 
 - [Decision record](docs/decision-record.md) — the `decision_record` in `--format json`: decision_id, provenance, left-alone reasons, approval/execution/verify slots
+- [Generic input schema](docs/generic-input.md) — feed remedify from any scanner by converting to documented JSON
 - [Adding a scanner parser](docs/adding-a-scanner.md) — the normalized finding shape a new parser must produce
 - [Windows remediation research notes](docs/windows-research.md) — how Windows patching maps onto remedify's concepts
 
