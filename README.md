@@ -206,7 +206,8 @@ They are complementary: containers with a registry workflow → copa; **hosts, l
 - **Distro-aware commands**: apt (Ubuntu/Debian), dnf/yum (RHEL/Rocky/Alma/Amazon/Fedora), apk (Alpine), zypper (SUSE)
 - **Consolidated steps**: binary packages from one source package (e.g. e2fsprogs + libcom-err2 + libext2fs2 + libss2) become **one** command, not four
 - **"No fix available" section**: findings without a fixed version are reported with their vendor status (`affected`, `will_not_fix`, `end_of_life`) — never silently dropped
-- **EOL awareness**: detects end-of-life distro versions and warns when fixes require ESM enrollment or an OS migration
+- **EOL awareness**: detects end-of-life distro versions and warns when fixes require ESM enrollment or an OS migration. In image context (`--context image`), an EOL OS — or findings with no fix in the current release — also gets a computed **base-image tag recommendation** (e.g. `ubuntu:22.04` → `ubuntu:24.04`, LTS only; `debian:11` → `debian:12`) from the vendored endoflife.date snapshot, in Markdown, PR comment, JSON (`base_image`), and the decision record. When the snapshot has no data for the OS, remedify says the recommendation was not computed instead of guessing
+- **Manifest diff**: `--format manifest-diff` renders language-package fixes as unified diff against `package.json` / `requirements.txt` / `go.mod` / `pom.xml` / `Gemfile` / `composer.json` / `Cargo.toml` / `.csproj`. Pass the real file with `--manifest package.json` (repeatable) for an applyable diff; without it you get clearly labelled minimal fragments. OS packages and no-fix findings are listed as not-covered with reasons, never dropped — this is the foundation for PR-generating automation
 - **Backport detection**: flags vendor backports (`~ubuntu`, `.el9`, `.amzn2`, `+esm`, `+deb`) and explains why the version won't match upstream
 - **Operational hints**: kernel → reboot required; glibc → reboot recommended; OpenSSL → restart linked services
 - **Advisory surfacing**: vendor sources first (USN, RHSA, ALAS, DSA), NVD as fallback, near-duplicates collapsed
@@ -307,7 +308,8 @@ output, every time.
 
 | Option | Values | Default | Purpose |
 |---|---|---|---|
-| `--format` | `markdown` `shell` `json` `ansible` `pr-comment` `sarif` `cyclonedx-vex` | `markdown` | Output format |
+| `--format` | `markdown` `shell` `json` `ansible` `pr-comment` `sarif` `cyclonedx-vex` `manifest-diff` | `markdown` | Output format |
+| `--manifest FILE` | path | | With `--format manifest-diff`: real manifest to diff against (repeatable); without it, labelled fragments are emitted |
 | `--min-severity` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | show all | Filter remediation steps (unfixed findings are **never** hidden) |
 | `--fail-on` | `LOW` `MEDIUM` `HIGH` `CRITICAL` | | CI gate: exit with code 2 if any finding at or above this severity exists |
 | `--vex FILE` | OpenVEX file | | Suppress findings marked `not_affected`/`fixed`; repeatable, suppressed findings are listed with their reason |
