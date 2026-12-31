@@ -519,6 +519,102 @@ def detect_eol_live(family, os_name, today=None):
     return detect_eol(family, os_name, today)
 
 
+# Base-image tag recommendation (#19). In image context, when the OS is EOL
+# or findings have no fix in the current release, patching in place is the
+# wrong decision: the durable fix is moving the FROM line to a supported
+# release. The recommendation is computed from the same vendored
+# endoflife.date snapshot as detect_eol — offline, deterministic, and
+# explicit when the snapshot cannot answer (never guessed).
+BASE_IMAGE_NAMES = {
+    "ubuntu": "ubuntu", "debian": "debian", "alpine": "alpine",
+    "amazon": "amazonlinux", "centos": "centos", "fedora": "fedora",
+    "rocky": "rockylinux", "almalinux": "almalinux",
+}
+
+
+def _cycle_key(cycle):
+    """Numeric sort key for a release cycle ('22.04' > '9', '2023' > '2')."""
+    parts = []
+    for part in _s(cycle).split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def _cycle_eol_past(cycle, today):
+    import datetime
+    eol = cycle.get("eol")
+    if eol is True:
+        return True
+    if isinstance(eol, str):
+        try:
+            return datetime.date.fromisoformat(eol) <= today
+        except ValueError:
+            return False
+    return False
+
+
+def base_image_recommendation(family, os_name, today=None, cycles=None):
+    """Recommend the next supported base-image tag, or say why not (#19).
+
+    Picks the smallest cycle newer than the current one that is still
+    supported (for Ubuntu, LTS cycles only — a base image should not land
+    on a 9-month interim release). Returns a dict with status one of
+    'recommended', 'none_supported' (snapshot known, nothing newer is
+    supported — migrate distro), or 'unknown' (no snapshot data for this
+    OS/release, so no recommendation is computed rather than guessed).
+    """
+    import datetime
+    today = today or datetime.date.today()
+    fam = _s(family).lower()
+    version = _s(os_name).strip().split()[0] if _s(os_name).strip() else ""
+    image = BASE_IMAGE_NAMES.get(fam)
+    current = f"{image}:{version}" if image and version else None
+    base = {"current": current, "current_cycle": version or None,
+            "recommended": None, "recommended_cycle": None,
+            "recommended_eol": None}
+    product = ENDOFLIFE_PRODUCTS.get(fam)
+    if cycles is None:
+        cycles = _vendored_eol_products().get(product) if product else None
+    if not product or not cycles or not version:
+        return dict(base, status="unknown",
+                    reason=(f"no EOL snapshot data for '{fam or 'unknown'}' — "
+                            f"base-image recommendation not computed"))
+    known = [c for c in cycles if isinstance(c, dict) and _s(c.get("cycle"))]
+    current_known = any(
+        version == _s(c["cycle"]) or version.startswith(_s(c["cycle"]) + ".")
+        or _s(c["cycle"]) == version.split(".")[0] for c in known)
+    if not current_known:
+        return dict(base, status="unknown",
+                    reason=(f"{fam} {version} is not in the EOL snapshot — "
+                            f"base-image recommendation not computed"))
+    candidates = []
+    for cycle in known:
+        cyc = _s(cycle["cycle"])
+        if _cycle_key(cyc) <= _cycle_key(version):
+            continue
+        if _cycle_eol_past(cycle, today):
+            continue
+        if fam == "ubuntu" and not (cyc.endswith(".04")
+                                    and _cycle_key(cyc)[0] % 2 == 0):
+            continue  # LTS only for a base image
+        candidates.append(cycle)
+    if not candidates:
+        return dict(base, status="none_supported",
+                    reason=(f"no newer supported {fam} release in the EOL "
+                            f"snapshot — migrate to a supported distribution"))
+    best = min(candidates, key=lambda c: _cycle_key(c["cycle"]))
+    cycle = _s(best["cycle"])
+    return dict(base, status="recommended",
+                recommended=f"{image}:{cycle}" if image else None,
+                recommended_cycle=cycle,
+                recommended_eol=best.get("eol")
+                if isinstance(best.get("eol"), str) else None,
+                reason=(f"smallest still-supported {fam} release newer "
+                        f"than {version} in the EOL snapshot"
+                        + (" (LTS only)" if fam == "ubuntu" else "")))
+
+
 def classify_references(refs):
     """Return list of (label, url), vendor advisories first, deduped, max 3.
 
@@ -1948,13 +2044,25 @@ def build_plan(parsed, min_severity="UNKNOWN", context="auto", eol_fn=detect_eol
     else:
         effective_context = context
 
+    eol_warning = eol_fn(parsed["family"], parsed["os_name"])
+    # #19: in image context, an EOL OS or findings with no fix in the
+    # current release mean the decision is "move the base image", not
+    # "patch harder". Surface the computed tag (or why none is computed).
+    base_image = None
+    if effective_context == "image" and (eol_warning or unfixed):
+        base_image = base_image_recommendation(parsed["family"],
+                                               parsed["os_name"])
+        base_image["trigger"] = ("os_eol" if eol_warning
+                                 else "no_fix_in_current_release")
+
     return {
         "target": parsed["target"],
         "os": f'{parsed["family"]} {parsed["os_name"]}'.strip(),
         "pkg_manager": pkg_manager,
         "preflight": bool(preflight),
         "preamble": preamble(pkg_manager) if pkg_manager else None,
-        "eol_warning": eol_fn(parsed["family"], parsed["os_name"]),
+        "eol_warning": eol_warning,
+        "base_image": base_image,
         "third_party": third_party,
         "context": effective_context,
         "items": items,
@@ -2065,6 +2173,23 @@ def _step_title(step):
     return f"{pkgs[0]} (+{len(pkgs) - 1} related packages)"
 
 
+def _base_image_note(plan):
+    """One-line base-image recommendation (#19), or None."""
+    rec = plan.get("base_image")
+    if not rec:
+        return None
+    why = ("the OS is end-of-life" if rec.get("trigger") == "os_eol"
+           else "some findings have no fix in the current release")
+    if rec["status"] == "recommended":
+        target = rec["recommended"] or f"release {rec['recommended_cycle']}"
+        until = (f" (supported until {rec['recommended_eol']})"
+                 if rec.get("recommended_eol") else "")
+        return (f"**Base image**: because {why}, move the `FROM` line to "
+                f"`{target}`{until} and rebuild — {rec['reason']}.")
+    return (f"**Base image**: because {why}, a base-image move is the "
+            f"durable fix, but {rec['reason']}.")
+
+
 def render_markdown(plan):
     lines = []
     lines.append(f"# Remediation plan: `{plan['target']}`")
@@ -2095,6 +2220,10 @@ def render_markdown(plan):
     lines.append("")
     if plan["eol_warning"]:
         lines.append(f"> ⚠️ **EOL**: {plan['eol_warning']}")
+        lines.append("")
+    base_note = _base_image_note(plan)
+    if base_note:
+        lines.append(f"> 🐳 {base_note}")
         lines.append("")
     if plan["third_party"]:
         lines.append(f"> ℹ️ **Third-party image** (built by {plan['third_party']}): "
@@ -2297,6 +2426,11 @@ def render_pr_comment(plan):
     if plan["eol_warning"]:
         lines.append(f"> ⚠️ **EOL**: {plan['eol_warning']}")
         lines.append("")
+    base_note = _base_image_note(plan)
+    if base_note:
+        lines.append("> 🐳 " + base_note.replace("|", "\\|")
+                     .replace("\r", " ").replace("\n", " "))
+        lines.append("")
     if plan["third_party"]:
         lines.append(f"> ℹ️ Third-party image (built by "
                      f"{plan['third_party']}): prefer upgrading to the "
@@ -2402,6 +2536,185 @@ def render_pr_comment(plan):
                  f"plan, same input → same output. remedify decides the "
                  f"fix; it does not apply it.</sub>")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Manifest diff output (#18) — the declarative-target decision as a diff
+# ---------------------------------------------------------------------------
+# Language-package fixes belong in a manifest, not in a shell script run
+# against a live box. This renders the decision as unified-diff text a
+# human (or a future PR-generating tool) can apply: with --manifest FILE
+# the diff is computed against the real file content; without it, each
+# change is a minimal fragment derived from package + from/to, clearly
+# labelled as such (line numbers/context must be adjusted to the real
+# file). OS packages, unclassified and no-fix findings are listed as
+# not-covered with reasons — never silently dropped.
+
+MANIFEST_FILES = {
+    "npm": "package.json", "python": "requirements.txt", "go": "go.mod",
+    "java": "pom.xml", "ruby": "Gemfile", "php": "composer.json",
+    "rust": "Cargo.toml", "dotnet": "packages.csproj",
+}
+# Lockfiles seen in scan locations -> the manifest a human edits.
+LOCKFILE_TO_MANIFEST = {
+    "package-lock.json": "package.json", "yarn.lock": "package.json",
+    "pnpm-lock.yaml": "package.json", "poetry.lock": "pyproject.toml",
+    "Pipfile.lock": "Pipfile", "Gemfile.lock": "Gemfile",
+    "composer.lock": "composer.json", "Cargo.lock": "Cargo.toml",
+    "go.sum": "go.mod",
+}
+
+
+def _manifest_path_for(step):
+    """Manifest path for an app step, from scan locations when known."""
+    for loc in step.get("locations") or []:
+        loc = _s(loc).strip()
+        if not loc:
+            continue
+        directory, _, base = loc.rpartition("/")
+        manifest = LOCKFILE_TO_MANIFEST.get(base, base)
+        return f"{directory}/{manifest}" if directory else manifest
+    return MANIFEST_FILES.get(step.get("ecosystem"), "manifest")
+
+
+def _manifest_lines(step):
+    """(old_line, new_line) fragment for one app step, per ecosystem."""
+    pkg, old, new = step["package"], step["installed"], step["fix_version"]
+    eco = step.get("ecosystem")
+    if eco == "npm":
+        return (f'    "{pkg}": "^{old}",', f'    "{pkg}": "^{new}",')
+    if eco == "python":
+        return (f"{pkg}=={old}", f"{pkg}=={new}")
+    if eco == "go":
+        return (f"\t{pkg} v{old.lstrip('v')}", f"\t{pkg} v{new.lstrip('v')}")
+    if eco == "java":
+        return (f"        <version>{old}</version>  <!-- {pkg} -->",
+                f"        <version>{new}</version>  <!-- {pkg} -->")
+    if eco == "ruby":
+        return (f'gem "{pkg}", "{old}"', f'gem "{pkg}", "{new}"')
+    if eco == "php":
+        return (f'    "{pkg}": "^{old}",', f'    "{pkg}": "^{new}",')
+    if eco == "rust":
+        return (f'{pkg} = "{old}"', f'{pkg} = "{new}"')
+    if eco == "dotnet":
+        return (f'    <PackageReference Include="{pkg}" Version="{old}" />',
+                f'    <PackageReference Include="{pkg}" Version="{new}" />')
+    return (f"{pkg} {old}", f"{pkg} {new}")
+
+
+def _apply_manifest_content(content, steps):
+    """Rewrite installed->fix versions in real manifest text.
+
+    Only lines that mention the package AND its installed version are
+    touched, and only the version token is replaced (range prefixes like
+    ^, ==, v are preserved). Returns (new_content, applied, missed).
+    """
+    lines = content.splitlines()
+    applied, missed = [], []
+    for step in steps:
+        pkg, old, new = step["package"], step["installed"], step["fix_version"]
+        hit = False
+        for i, line in enumerate(lines):
+            if pkg in line and old in line:
+                lines[i] = line.replace(old, new, 1)
+                hit = True
+                break
+        (applied if hit else missed).append(step)
+    return "\n".join(lines) + ("\n" if content.endswith("\n") else ""), \
+        applied, missed
+
+
+def render_manifest_diff(plan, manifests=None):
+    """Unified-diff text for the language-package part of the plan (#18).
+
+    `manifests` maps path -> real file content (from --manifest); steps
+    whose manifest content is available get a real, applyable diff via
+    difflib, the rest get labelled minimal fragments.
+    """
+    import difflib
+    manifests = manifests or {}
+    by_path = defaultdict(list)
+    for step in plan.get("app_steps", []):
+        by_path[_manifest_path_for(step)].append(step)
+
+    out = [f"# remedify manifest diff for {plan['target']} ({plan['os']})",
+           "# Language-package fixes as unified diff — apply, regenerate "
+           "the lockfile,",
+           "# rebuild, redeploy. remedify decides the fix; it does not "
+           "apply it."]
+    base_note = _base_image_note(plan)
+    if base_note:
+        out.append("# " + base_note.replace("`", ""))
+    if not by_path:
+        out.append("# No language-package fixes in this plan.")
+    for path in sorted(by_path):
+        steps = by_path[path]
+        content = manifests.get(path)
+        if content is None:
+            # --manifest may be given as any path; match by basename too
+            base = path.rpartition("/")[2]
+            for given, text in manifests.items():
+                if given.rpartition("/")[2] == base:
+                    content = text
+                    break
+        out.append("")
+        if content is not None:
+            new_content, applied, missed = _apply_manifest_content(
+                content, steps)
+            diff = difflib.unified_diff(
+                content.splitlines(), new_content.splitlines(),
+                fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="")
+            out.append(f"diff --git a/{path} b/{path}")
+            out.extend(diff)
+            for step in missed:
+                out.append(f"# NOT FOUND in {path}: {step['package']} "
+                           f"{step['installed']} -> {step['fix_version']} "
+                           f"({', '.join(step['cves'])}) — it may be a "
+                           f"transitive dependency; pin it via the "
+                           f"ecosystem's override mechanism.")
+        else:
+            out.append(f"# FRAGMENT for {path}: manifest content was not "
+                       f"provided (--manifest {path}), so these hunks are "
+                       f"minimal from/to fragments — adjust line numbers "
+                       f"and context to the real file before applying.")
+            out.append(f"diff --git a/{path} b/{path}")
+            out.append(f"--- a/{path}")
+            out.append(f"+++ b/{path}")
+            for step in steps:
+                old_line, new_line = _manifest_lines(step)
+                note = f"# {step['package']} ({', '.join(step['cves'])}) " \
+                       f"{step['severity']}"
+                if step.get("warning"):
+                    note += f" — {step['warning']}"
+                out.append(note)
+                out.append("@@ -1,1 +1,1 @@")
+                out.append(f"-{old_line}")
+                out.append(f"+{new_line}")
+
+    not_covered = []
+    for step in plan.get("steps", []):
+        not_covered.append(
+            f"#   {', '.join(step['packages'])} {step['installed']} -> "
+            f"{step['fix_version']} — OS package: use --format shell/"
+            f"ansible, or update the base image and rebuild")
+    for u in plan.get("unfixed", []):
+        not_covered.append(
+            f"#   {u['package']} {u['installed']} — no fix available: "
+            f"{u['status_label']}")
+    for u in plan.get("unclassified", []):
+        not_covered.append(
+            f"#   {u['package']} ({u['ecosystem']}) — unclassified "
+            f"ecosystem, no manifest mapping; review manually")
+    for s in plan.get("suppressed", []):
+        not_covered.append(
+            f"#   {s['package']} {s['cve']} — suppressed (triaged): "
+            f"{s['reason']}")
+    if not_covered:
+        out.append("")
+        out.append("# Not covered by this manifest diff (listed, not "
+                   "dropped):")
+        out.extend(not_covered)
+    return "\n".join(out) + "\n"
 
 
 def render_shell(plan):
@@ -2634,8 +2947,11 @@ def decision_record(plan):
                 "unavailable (plan built without input bytes); "
                 "decision_id falls back to plan content"),
         },
-        "decision": {"steps": steps,
-                     "preflight": bool(plan.get("preflight", True))},
+        "decision": dict(
+            {"steps": steps,
+             "preflight": bool(plan.get("preflight", True))},
+            **({"base_image": plan["base_image"]}
+               if plan.get("base_image") else {})),
         "left_alone": left_alone,
         "references": {"approval": None, "execution": None, "verify": None},
     }
@@ -3412,8 +3728,14 @@ def main():
     ap.add_argument("scan", nargs="?", default=None,
                     help="Path to Trivy JSON, Sysdig scan-result JSON, or Sysdig CSV "
                          "export ('-' for stdin). Omit when using --from-sysdig.")
-    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible", "pr-comment", "sarif", "cyclonedx-vex"],
+    ap.add_argument("--format", choices=["markdown", "shell", "json", "ansible", "pr-comment", "sarif", "cyclonedx-vex", "manifest-diff"],
                     default="markdown")
+    ap.add_argument("--manifest", action="append", default=None, metavar="FILE",
+                    help="With --format manifest-diff: real manifest file "
+                         "(package.json, requirements.txt, go.mod, ...) to "
+                         "diff against, producing an applyable unified "
+                         "diff. Repeatable. Without it, minimal labelled "
+                         "fragments are emitted (#18).")
     ap.add_argument("--min-severity", default="UNKNOWN",
                     choices=["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"])
     ap.add_argument("--context", default="auto", choices=["auto", "host", "image"],
@@ -3561,6 +3883,16 @@ def main():
         print(render_sarif(plans))
     elif args.format == "cyclonedx-vex":
         print(render_cyclonedx_vex(plans))
+    elif args.format == "manifest-diff":
+        manifests = {}
+        for path in args.manifest or []:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    manifests[path] = f.read()
+            except OSError as e:
+                sys.exit(f"error: cannot read --manifest {path}: {e}")
+        print("\n".join(render_manifest_diff(plan, manifests)
+                        for plan in plans), end="")
     elif args.format == "pr-comment":
         print("\n\n---\n\n".join(render_pr_comment(plan) for plan in plans))
     elif args.format == "ansible":
