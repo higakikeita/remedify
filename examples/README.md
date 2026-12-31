@@ -32,6 +32,7 @@ input are [output-ubuntu.md](output-ubuntu.md) (Markdown),
 | `sysdig-scan-result.json` | `python3 remedify.py examples/sysdig-scan-result.json` | Sysdig scan JSON: OS + Java/npm findings |
 | `sysdig-report.csv` | `python3 remedify.py examples/sysdig-report.csv` | Sysdig vulnerability report CSV |
 | `sysdig-api-v1.json` | `python3 remedify.py examples/sysdig-api-v1.json` | Sysdig VM API response shape |
+| `generic.json` | `python3 remedify.py examples/generic.json` | Public generic input schema — any scanner can feed remedify (see docs/generic-input.md) |
 
 Input format is auto-detected; `--input` can force it.
 
@@ -54,3 +55,4 @@ python3 remedify.py --baseline examples/trivy-ubuntu.json examples/trivy-ubuntu-
 Verify diffs the before/after scans and reports what was fixed, what was
 upgraded but still short of the fix version, and what is new. Add
 `--fail-on HIGH` to use it as a CI gate (exit code 2).
+

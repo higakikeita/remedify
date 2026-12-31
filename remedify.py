@@ -1315,6 +1315,86 @@ def fetch_sysdig(api_url: str, token: str, result_id: str = None, filter_expr: s
     sys.exit(f"error: result not found on any known endpoint (last: {last_err}).")
 
 
+# ---------------------------------------------------------------------------
+# Generic input parser (public, vendor-neutral schema)
+# ---------------------------------------------------------------------------
+# Any scanner (or spreadsheet, or in-house tool) can feed remedify by
+# converting its output to this documented JSON shape — no parser code
+# needed. See docs/generic-input.md for the schema. Findings go through
+# the same _add_finding routing and identifier validation as every other
+# parser: the trust boundary does not move just because the input is
+# "generic".
+
+GENERIC_SCHEMA = "remedify/generic-input"
+# ecosystem label -> internal ecosystem. "os" (or absent) = OS package.
+GENERIC_ECOSYSTEMS = dict(LANG_ECOSYSTEMS)
+GENERIC_ECOSYSTEMS.update({
+    "pypi": "python", "maven": "java", "rubygems": "ruby",
+    "crates.io": "rust", "packagist": "php", "nuget": "dotnet",
+    "go": "go", "npm": "npm", "pip": "python",
+})
+
+
+def parse_generic(data: dict, os_override: str = None):
+    """Parse the public generic-input schema (docs/generic-input.md).
+
+    Raises ValueError with a human-readable message on schema violations
+    (missing required fields, wrong types) so callers can fail cleanly
+    instead of tracebacking. Individual findings with unsafe identifiers
+    are rejected by _add_finding and surfaced, never dropped.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("generic input must be a JSON object")
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError(
+            "generic input requires a 'findings' list "
+            "(see docs/generic-input.md)")
+    os_info = _d(data.get("os"))
+    parsed = _empty_parsed(
+        target=_s(data.get("target")) or "unknown",
+        family=_s(os_info.get("family")).lower(),
+        os_name=_s(os_info.get("version")),
+    )
+    for i, record in enumerate(findings):
+        if not isinstance(record, dict):
+            raise ValueError(f"findings[{i}] must be an object")
+        pkg = _s(record.get("package")).strip()
+        if not pkg:
+            raise ValueError(f"findings[{i}] is missing required 'package'")
+        eco_raw = _s(record.get("ecosystem")).strip().lower()
+        ecosystem = None
+        unknown_eco = None
+        if eco_raw and eco_raw != "os":
+            ecosystem = GENERIC_ECOSYSTEMS.get(eco_raw)
+            if not ecosystem:
+                # Unmappable type: surface in unclassified, never drop.
+                unknown_eco = eco_raw
+        refs = [r for r in _l(record.get("advisories")) if isinstance(r, str)]
+        refs += [r for r in _l(record.get("references")) if isinstance(r, str)]
+        _add_finding(
+            parsed,
+            pkg=pkg,
+            installed=_s(record.get("installed_version")) or None,
+            fixed=_s(record.get("fixed_version")).strip(),
+            severity=(_s(record.get("severity")) or "UNKNOWN").upper(),
+            vuln_id=(_s(record.get("cve")) or _s(record.get("vuln_id"))
+                     or _s(record.get("id"))),
+            status=_s(record.get("status")),
+            title=_s(record.get("title")),
+            references=refs,
+            ecosystem=ecosystem,
+            location=_s(record.get("location")) or None,
+            in_use=bool(record.get("in_use")),
+            exploitable=bool(record.get("exploitable")),
+            kev=bool(record.get("kev")),
+            unknown_ecosystem=unknown_eco,
+        )
+    if os_override:
+        parsed["family"], parsed["os_name"] = parse_os_string(os_override)
+    return parsed
+
+
 def detect_input_format(raw: str):
     stripped = raw.lstrip()
     if stripped[:1] in ("{", "["):
@@ -1327,6 +1407,12 @@ def detect_input_format(raw: str):
             # to "trivy" so callers fail cleanly (missing 'Results')
             # instead of feeding JSON to the CSV parser.
             return "trivy"
+        if _s(data.get("schema")).startswith(GENERIC_SCHEMA):
+            return "generic"
+        if isinstance(data.get("findings"), list) and data["findings"] and \
+                all(isinstance(f, dict) and "package" in f
+                    for f in data["findings"]):
+            return "generic"
         if "Results" in data:
             return "trivy"
         if "matches" in data:
@@ -1361,7 +1447,7 @@ def parse_scan_file(path, input_fmt="auto", os_override=None):
         sys.exit(f"error: '{path}' is empty.")
     fmt = input_fmt if input_fmt != "auto" else detect_input_format(raw)
 
-    if fmt in ("trivy", "grype", "osv", "sysdig-json"):
+    if fmt in ("trivy", "grype", "osv", "sysdig-json", "generic"):
         try:
             data = json.loads(raw)
         except ValueError as e:
@@ -1380,6 +1466,11 @@ def parse_scan_file(path, input_fmt="auto", os_override=None):
         parsed = parse_osv(data, os_override=os_override)
     elif fmt == "sysdig-json":
         parsed = parse_sysdig_json(data, os_override=os_override)
+    elif fmt == "generic":
+        try:
+            parsed = parse_generic(data, os_override=os_override)
+        except ValueError as e:
+            sys.exit(f"error: '{path}': {e}")
     else:
         parsed = parse_sysdig_csv(raw, os_override=os_override)
     # Provenance for the decision record (#26): hash of the exact input
@@ -2866,7 +2957,7 @@ def main():
                          "patches in place. Default: auto-detect from the target.")
     ap.add_argument("--input",
                     choices=["auto", "trivy", "grype", "osv", "sysdig-csv",
-                             "sysdig-json"],
+                             "sysdig-json", "generic"],
                     default="auto", help="Input format (default: auto-detect)")
     ap.add_argument("--os", dest="os_override", default=None, metavar="FAMILY:VERSION",
                     help="OS override for inputs lacking OS metadata, "
